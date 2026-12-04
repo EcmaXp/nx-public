@@ -1,0 +1,132 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+repo="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
+machine="${PIBOX_MACHINE:-pibox}"
+user=agent
+here="$(realpath .)"
+mount="$here:/workspace"
+state="${XDG_STATE_HOME:-$HOME/.local/state}/pibox"
+stamp=/var/lib/pibox/provisioned
+
+flake_hash() {
+  (cd "$repo" && find flake.nix flake.lock machine -type f -print0 | LC_ALL=C sort -z | xargs -0 shasum -a 256) |
+    shasum -a 256 | cut -d' ' -f1
+}
+
+session_live() {
+  orb -m "$machine" -u root pgrep -u "$user" -f bin/pibox-exec >/dev/null
+}
+
+provision() {
+  COPYFILE_DISABLE=1 tar -C "$repo" -cf - flake.nix flake.lock machine |
+    orb -m "$machine" -u root sh -c \
+      'find /etc/nixos -mindepth 1 -delete && tar -xf - -C /etc/nixos --no-same-owner --no-same-permissions'
+  orb -m "$machine" -u root env NIX_CONFIG='experimental-features = nix-command flakes' \
+    nixos-rebuild switch --flake /etc/nixos#pibox
+  orb -m "$machine" -u root sh -c "mkdir -p ${stamp%/*} && cat > $stamp" <<<"$hash"
+}
+
+uplink() {
+  local key="$state/uplink_key" control="$state/$machine.ctl" log="$state/$machine.uplink.log"
+  mkdir -p "$state"
+  if ssh -F /dev/null -S "$control" -O check uplink 2>/dev/null; then
+    return
+  fi
+  if [ ! -e "$key" ]; then
+    ssh-keygen -q -t ed25519 -N '' -C pibox-uplink -f "$key"
+  fi
+  orb -m "$machine" -u root sh -c \
+    'mkdir -p /var/lib/pibox/uplink && cat > /var/lib/pibox/uplink/authorized_keys' <"$key.pub"
+  if ! ssh -F /dev/null -f -N -M -S "$control" -i "$key" \
+    -o IdentitiesOnly=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+    -o LogLevel=ERROR -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 \
+    -o ProxyCommand="orb -m $machine -u root pibox-uplink-sshd" \
+    -R /run/pibox-uplink/ollama.sock:127.0.0.1:11434 caddy@uplink >"$log" 2>&1; then
+    cat "$log" >&2
+    exit 1
+  fi
+}
+
+check_mount() {
+  local flake home reason=
+  flake="$(cd "$repo" && realpath .)"
+  home="$(cd "$HOME" && realpath .)"
+  if [ "$here" = / ]; then
+    reason="it is the root folder"
+  elif [[ $home/ == "$here"/* ]]; then
+    reason="it holds the home folder $home"
+  elif [[ $here/ == "$flake"/* || $flake/ == "$here"/* ]]; then
+    reason="it overlaps the pibox flake at $flake"
+  fi
+  if [ -n "$reason" ]; then
+    echo "pibox: refusing to mount $here: $reason" >&2
+    exit 1
+  fi
+}
+
+rebuild=false
+uplink_only=false
+case "${1:-}" in
+--rebuild)
+  rebuild=true
+  shift
+  ;;
+--uplink)
+  uplink_only=true
+  shift
+  ;;
+esac
+
+if ! "$uplink_only"; then
+  check_mount
+fi
+
+if ! orb list -q | grep -xF "$machine" >/dev/null; then
+  check_mount
+  orb create --isolated --isolate-network --user "$user" --memory 8G --cpus 4 --mount "$mount" nixos:unstable "$machine"
+  rebuild=true
+fi
+
+hash="$(flake_hash)"
+if ! "$rebuild" && [ "$(orb -m "$machine" -u root cat "$stamp" 2>/dev/null || true)" != "$hash" ]; then
+  if session_live; then
+    echo "pibox: $machine is behind this flake; run pibox --rebuild after the live session exits" >&2
+  else
+    rebuild=true
+  fi
+fi
+
+if "$rebuild"; then
+  provision
+fi
+
+if "$uplink_only"; then
+  uplink
+  exit
+fi
+
+restart=false
+if [ "$(orb config get "machine.$machine.mounts")" != "$mount" ]; then
+  restart=true
+fi
+if [ "$(orb config get "machine.$machine.isolate_network")" != true ]; then
+  restart=true
+fi
+
+if "$restart"; then
+  if session_live; then
+    echo "pibox: $machine is busy in another folder; exit that session or set PIBOX_MACHINE" >&2
+    exit 1
+  fi
+  if ! output=$(orb config set "machine.$machine.mounts" "$mount" 2>&1) ||
+    ! output=$(orb config set "machine.$machine.isolate_network" true 2>&1); then
+    echo "$output" >&2
+    exit 1
+  fi
+  orb restart "$machine"
+fi
+
+uplink
+
+exec orb -m "$machine" -u "$user" -w /workspace pibox "$@"

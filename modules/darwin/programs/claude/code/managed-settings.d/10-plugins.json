@@ -1,0 +1,17 @@
+{
+  "extraKnownMarketplaces": {
+    "nx": {
+      "source": {
+        "source": "directory",
+        "path": "/etc/nix-darwin"
+      }
+    }
+  },
+  "enabledPlugins": {
+    "nx@nx": true
+  },
+  "prependPlugins": [
+    "nx@nx",
+    "sec-default@builtin"
+  ]
+}

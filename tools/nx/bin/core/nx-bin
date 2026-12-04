@@ -1,0 +1,94 @@
+#!/usr/bin/env -S fish --no-config
+# nx-bin: rebuild ~/.nx/{bin,fish,fish/completions}/ from manifests.
+
+function _link_kind --argument-names manifest target kind
+    set -l manifest_file "$HOME/.nx/manifest/$manifest"
+    if not test -f "$manifest_file"
+        echo "nx-bin: missing manifest $manifest_file" >&2
+        return 1
+    end
+    mkdir -p "$target"; or return 1
+    set -l names
+    set -l files
+    for src in (string match -v '' < "$manifest_file")
+        test -d "$src"; or continue
+        set -l found
+        if test "$kind" = completions
+            set found (path filter -f -- $src/*)
+        else
+            set found (path filter -f -- $src/** | string match -v -- '*/completions/*')
+        end
+        for f in $found
+            set -l name (path basename -- $f)
+            test "$name" = .gitkeep; and continue
+            contains -- "$name" $names; and continue
+            set -a names $name
+            set -a files $f
+        end
+    end
+    if set -q files[1]
+        ln -s $files "$target/"; or return 1
+    end
+    echo (count $files)
+end
+
+function _swap --argument-names staged live
+    if not test -e "$live"; and not test -L "$live"
+        mv -T "$staged" "$live"
+        return
+    end
+    mv -T --exchange "$staged" "$live" 2>/dev/null; and return
+    mv -T "$live" "$staged.old"; and mv -T "$staged" "$live"
+end
+
+function _refresh
+    set -l nx_dir "$HOME/.nx"
+    mkdir -p "$nx_dir"; or return 1
+    set -l stage (mktemp -d "$nx_dir/.refresh.XXXXXX"); or return 1
+    set -l b (_link_kind bin "$stage/bin" bin)
+    and set -l f (_link_kind fish "$stage/fish" fish)
+    and set -l c (_link_kind fish-completions "$stage/fish/completions" completions)
+    and _swap "$stage/bin" "$nx_dir/bin"
+    and _swap "$stage/fish" "$nx_dir/fish"
+    set -l code $status
+    command rm -rf "$stage"
+    test $code -eq 0; or return $code
+    echo "nx bin: refreshed $b bin / $f fish / $c completions"
+end
+
+function _status
+    set -l nx_dir "$HOME/.nx"
+    for t in bin fish fish-completions
+        set -l m "$nx_dir/manifest/$t"
+        if test -f "$m"
+            echo "manifest $t: $m"
+        else
+            echo "manifest $t: MISSING"
+        end
+    end
+    for sub in bin fish fish/completions
+        set -l d "$nx_dir/$sub"
+        if test -d "$d"
+            set -l n (count (path filter -t link -- $d/*))
+            echo "$d: $n symlinks"
+        else
+            echo "$d: MISSING"
+        end
+    end
+end
+
+if test (count $argv) -eq 0
+    _status
+    exit 0
+end
+
+switch $argv[1]
+    case refresh
+        _refresh
+    case status
+        _status
+    case '*'
+        echo "nx-bin: unknown command: $argv[1]" >&2
+        echo "usage: nx-bin [refresh|status]" >&2
+        exit 1
+end

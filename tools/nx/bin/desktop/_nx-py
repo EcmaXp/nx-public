@@ -1,0 +1,54 @@
+#!/bin/sh
+root=$HOME/nx
+venv=$root/.venv
+stamp=$venv/.nx-synced
+
+unset UV UV_RUN_RECURSION_DEPTH
+[ "${VIRTUAL_ENV-}" = "$venv" ] && unset VIRTUAL_ENV
+case ":$PATH:" in
+*":$venv/bin:"*)
+    old=$PATH
+    PATH=
+    set -f
+    IFS=:
+    for p in $old; do
+        [ "$p" = "$venv/bin" ] || PATH=${PATH:+$PATH:}$p
+    done
+    set +f
+    unset IFS
+    ;;
+esac
+
+fresh() {
+    [ -x "$venv/bin/python" ] && [ -e "$stamp" ] || return 1
+    for f in "$root/uv.lock" "$root/pyproject.toml" "$root"/tools/*/pyproject.toml; do
+        [ -e "$f" ] || continue
+        [ "$stamp" -nt "$f" ] || return 1
+    done
+}
+
+if ! fresh; then
+    locked=
+    [ -e "$root/uv.lock" ] && locked=--locked
+    marker=$stamp.$$
+    : >"$marker" 2>/dev/null
+    if (cd "$root" && uv sync --project "$root" --all-packages $locked); then
+        mv -f "$marker" "$stamp" 2>/dev/null || : >"$stamp"
+    else
+        rm -f "$marker"
+        [ -x "$venv/bin/python" ] || exit 1
+        echo "_nx-py: uv sync failed, running the unsynced $venv (if uv.lock drifted, run nx lock uv)" >&2
+    fi
+fi
+
+if [ "${1-}" = -C ]; then
+    cd "$root/$2" || exit 1
+    shift 2
+fi
+if [ -d "${PYTHONPYCACHEPREFIX-}" ] && [ ! -w "$PYTHONPYCACHEPREFIX" ]; then
+    PYTHONPYCACHEPREFIX=$HOME/.cache/nx/python
+    export PYTHONPYCACHEPREFIX
+fi
+module=$1
+shift
+exec "$venv/bin/python" -P -m "$module" "$@"

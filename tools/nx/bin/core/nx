@@ -1,0 +1,29 @@
+#!/bin/sh
+# nx: Nix tool dispatcher
+
+list() {
+    echo "Available commands:"
+    {
+        for f in "$HOME"/.nx/bin/nx-* "$HOME"/.nx/fallback/bin/nx-*; do
+            [ -x "$f" ] && echo "${f##*/nx-}"
+        done
+        command -v nx-memory >/dev/null 2>&1 && echo memory
+    } | sort -u | sed 's/^/  nx /'
+}
+
+case "${1-}" in
+    "" | -h | --help)
+        list
+        exit 0
+        ;;
+esac
+
+command="$1"
+shift
+
+if ! command -v "nx-$command" >/dev/null 2>&1; then
+    echo "nx-$command: command not found" >&2
+    exit 127
+fi
+
+exec "nx-$command" "$@"
