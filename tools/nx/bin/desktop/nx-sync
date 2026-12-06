@@ -1,0 +1,2 @@
+#!/bin/sh
+exec "$HOME/nx/tools/nx/bin/desktop/_nx-py" -C tools/nx-syncers nx.syncers "$@"

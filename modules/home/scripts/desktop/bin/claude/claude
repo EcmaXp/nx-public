@@ -1,0 +1,11 @@
+#!/bin/sh
+export CLAUDE_CODE_GB_DISK_CACHE_WHEN_TELEMETRY_OFF=1
+IFS=:
+for dir in $PATH; do
+  case $dir in
+    "$HOME/.nx/bin" | "$HOME/.nx/fallback/bin") continue ;;
+  esac
+  [ -f "$dir/claude" ] && [ -x "$dir/claude" ] && exec "$dir/claude" "$@"
+done
+echo "claude: no claude binary on PATH behind the nx wrapper" >&2
+exit 127

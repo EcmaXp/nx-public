@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+self_dirs=":$HOME/.nx/bin:$HOME/.nx/fallback/bin:"
+real=
+IFS=: read -ra path_dirs <<<"$PATH"
+for dir in "${path_dirs[@]}"; do
+  [[ $self_dirs == *":$dir:"* ]] && continue
+  if [[ -f $dir/gh && -x $dir/gh ]]; then
+    real=$dir/gh
+    break
+  fi
+done
+if [[ -z $real ]]; then
+  echo "gh: no gh binary on PATH behind the nx wrapper" >&2
+  exit 127
+fi
+
+if [[ -t 2 && -z ${AI_AGENT}${CLAUDECODE}${CLAUDE_CODE}${CODEX_THREAD_ID}${CODEX_SANDBOX} ]]; then
+  exec "$real" "$@"
+fi
+
+drop_listen_hint='
+  skip == 1 { if (/^    gh event listen /) { skip = 2; next }; print held; skip = 0 }
+  skip == 2 { if (/^  - /) next; skip = 0 }
+  /^hint: .*, use this instead of polling:$/ { skip = 1; held = $0; next }
+  { print; fflush() }
+  END { if (skip == 1) print held }
+'
+exec 3>&1
+"$real" "$@" 2>&1 >&3 3>&- | awk "$drop_listen_hint" >&2 3>&-
+exit "${PIPESTATUS[0]}"
