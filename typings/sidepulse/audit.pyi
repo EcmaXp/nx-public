@@ -1,0 +1,3 @@
+from pathlib import Path
+
+def default_status_audit_log_path(home: Path | None = ...) -> Path: ...

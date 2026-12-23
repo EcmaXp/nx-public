@@ -1,0 +1,28 @@
+diff --git i/tui/send.go w/tui/send.go
+index 3c7cac4..80859d7 100644
+--- i/tui/send.go
++++ w/tui/send.go
+@@ -104,7 +104,7 @@ func (m *model) onAgents(msg agentsMsg) tea.Cmd {
+ 	}
+ 	var here []rex.Agent
+ 	for _, a := range msg.agents {
+-		if m.inRepo(a.Cwd) {
++		if a.Block == m.beside || m.inRepo(a.Cwd) {
+ 			here = append(here, a)
+ 		}
+ 	}
+diff --git i/tui/turn.go w/tui/turn.go
+index 873026d..5b70c09 100644
+--- i/tui/turn.go
++++ w/tui/turn.go
+@@ -25,6 +25,10 @@ func (m *model) turnMembers() (ms []member, ask string, ok bool) {
+ 		if a.state == "" || a.app == appName || (m.rex != nil && block == m.rex.Block()) {
+ 			continue
+ 		}
++		if block == m.beside {
++			ms = append(ms, member{block, a.app, a.state, a.since})
++			continue
++		}
+ 		if !a.hasCwd {
+ 			if m.rex == nil {
+ 				return nil, "", false

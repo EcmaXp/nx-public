@@ -1,0 +1,4 @@
+#!/usr/bin/env -S fish --no-config
+
+set NIX_FLAKE_PATH (readlink ~/nx || echo ~/nx)
+exec nix repl --expr "{ nix = builtins.getFlake (toString $NIX_FLAKE_PATH); }" $argv

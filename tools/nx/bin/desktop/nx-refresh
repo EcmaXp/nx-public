@@ -1,0 +1,105 @@
+#!/usr/bin/env -S fish --no-config
+
+function _flake
+    if set -q NH_FLAKE
+        echo $NH_FLAKE
+    else
+        echo $HOME/nx
+    end
+end
+
+function _host
+    set -l host $NX_HOST
+    if test -z "$host"; and test -r $HOME/.nx/host
+        set host (string trim < $HOME/.nx/host)
+    end
+    test -n "$host"; or set host (hostname)
+    echo $host
+end
+
+function _state_dir
+    if set -q XDG_STATE_HOME
+        echo $XDG_STATE_HOME
+    else
+        echo $HOME/.local/state
+    end
+end
+
+function _out_link
+    set -l tmp /tmp
+    set -q TMPDIR; and set tmp (string trim -r -c / -- $TMPDIR)
+    echo $tmp/nx-refresh
+end
+
+function _build --argument-names flake host link
+    nix build --out-link $link \
+        "$flake#darwinConfigurations.$host.system" \
+        "$flake#homeConfigurations.\"$USER@$host\".activationPackage"
+end
+
+function _switch_darwin --argument-names flake host system
+    if test "$system" = (path resolve /run/current-system)
+        echo "nx refresh: darwin system unchanged, skipping activation"
+    else
+        nh darwin switch --no-nom "$flake#$host"
+    end
+end
+
+function _switch_home --argument-names home state
+    if test "$home" = (path resolve $state/home-manager/gcroots/current-home)
+        echo "nx refresh: home generation unchanged, skipping activation"
+        nx bin refresh
+    else
+        nh home switch --no-nom $home
+    end
+end
+
+function _upgrade_brew
+    brew update
+    and brew upgrade
+end
+
+function _upgrade_krew
+    type -q krew; or return 0
+    krew upgrade 2>&1 | string match -rv '^(Updated the local copy of plugin index\.|Upgrading plugin: .*|Skipping plugin .*, it is already on the newest version)$'
+    test $pipestatus[1] -eq 0
+end
+
+function _refresh_darwin
+    nx sync; or return
+
+    set -l flake (_flake)
+    set -l host (_host)
+    set -l link (_out_link)
+    _build $flake $host $link; or return
+    set -l state (_state_dir)
+
+    _switch_darwin $flake $host (path resolve $link); or return
+    _switch_home (path resolve $link-1) $state; or return
+
+    set -l logs $state/nx/refresh
+    mkdir -p $logs
+    set -l mise_log $logs/mise.log
+    set -l mise_status $logs/mise.status
+    command rm -f $mise_status
+    fish --no-config -c 'nx mise install; echo $status >$argv[1]' $mise_status </dev/null >$mise_log 2>&1 &
+    set -l mise_pid $last_pid
+    echo "nx refresh: nx mise install runs in the background (log: $mise_log)"
+
+    _upgrade_brew
+    and _upgrade_krew
+    set -l tail_status $status
+
+    wait $mise_pid
+    set -l mise_code 1
+    test -r $mise_status; and set mise_code (string trim < $mise_status)
+    echo "nx refresh: brew/krew exited $tail_status, nx mise install exited $mise_code"
+    test $tail_status -eq 0 -a "$mise_code" = 0
+end
+
+if test (uname) != Darwin
+    echo "nx refresh: only macOS is supported" >&2
+    exit 1
+end
+
+_refresh_darwin

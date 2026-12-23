@@ -1,0 +1,5 @@
+{
+  imports = [
+    ./nx.nix
+  ];
+}

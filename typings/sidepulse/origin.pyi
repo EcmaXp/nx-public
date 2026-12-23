@@ -1,0 +1,6 @@
+from collections.abc import Mapping
+from typing import Any
+
+def annotate_payload_with_origin(
+    provider: str, payload: dict[str, Any], *, env: Mapping[str, str] | None = ...
+) -> dict[str, Any]: ...

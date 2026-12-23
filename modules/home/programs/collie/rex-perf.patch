@@ -1,0 +1,2611 @@
+diff --git a/bridge/index.ts b/bridge/index.ts
+index 5da6e176b..362b95492 100644
+--- a/bridge/index.ts
++++ b/bridge/index.ts
+@@ -76,7 +76,7 @@ import {
+   factoryFor,
+   type MuxTarget,
+ } from "./mux/registry.ts";
+-import { REX_BINARY_OPTION } from "./mux/rex/adapter.ts";
++import { REX_BINARY_OPTION, REX_CLAUDE_ROOTS_OPTION, REX_MUX } from "./mux/rex/adapter.ts";
+ import { TERN_BINARY_OPTION } from "./mux/tern/adapter.ts";
+ import { TMUX_BINARY_OPTION } from "./mux/tmux/adapter.ts";
+ import type { MuxAdapter } from "./mux/types.ts";
+@@ -246,7 +246,7 @@ import {
+ } from "./sessions.ts";
+ import { bootSources, ENV_SOURCE_NAME, planPrograms, PROGRAMS_OFF_LOG, programsOff, sourcesPath, sourceTransportEnv, type DurableSource, type ProgramPlan } from "./sources.ts";
+ import { Snooze } from "./snooze.ts";
+-import { StateEngine } from "./state-engine.ts";
++import { StateEngine, UNWATCHED_POLL_MS } from "./state-engine.ts";
+ import { SubagentTracker } from "./subagents.ts";
+ import { TodoTracker } from "./todos.ts";
+ import { diskUsageFiles, usageDir, UsageTracker } from "./usage.ts";
+@@ -1790,6 +1790,7 @@ function terminalAdapter(socketPath: string): BuiltAdapter {
+       [ZELLIJ_BINARY_OPTION]: cfg.zellijBin,
+       [TERN_BINARY_OPTION]: cfg.ternBin,
+       [REX_BINARY_OPTION]: cfg.rexBin,
++      [REX_CLAUDE_ROOTS_OPTION]: cfg.journalRoots.claude.join("\n"),
+     },
+   };
+   return { adapter: createMux(muxRegistry, cfg.mux, target), target };
+@@ -1983,6 +1984,7 @@ const makeSession: SessionFactory = (name, endpoint, isPrimary) => {
+   const engine = new StateEngine(herdr, cfg.pollMs, {
+     argvNames: museNames === undefined ? {} : { [ARGV_NAMED_AGENT]: museNames },
+     titles: sessionTitles === null ? undefined : (pane) => sessionTitles.forPane(pane),
++    unwatchedPollMs: endpoint.kind === "terminal" && cfg.mux === REX_MUX ? UNWATCHED_POLL_MS : undefined,
+   });
+   // Bus events from this session's transitions. The engine stops with its session, and so does this feed.
+   attachSessionSource({
+@@ -2017,10 +2019,6 @@ const makeSession: SessionFactory = (name, endpoint, isPrimary) => {
+   // herd change, and while it's healthy the interval relaxes to the safety-net cadence. Events are
+   // ONLY a poke — the snapshot poll stays the source of truth — so a missed one costs one interval,
+   // not correctness. The fresh snapshot after any pane lifecycle change re-scopes the watch.
+-  // `attention` rides through the poker to the adapter's watch: an adapter that CENSUSES for topology
+-  // (zellij) tightens its cadence while a phone is plainly reading this collie, and one that pushes
+-  // ignores it entirely. The bridge's own poll cadence is NOT touched by this — that stays the
+-  // event-health question two lines below.
+   const poker = new EventPoker(herdr, { attention: () => engine.attention() });
+   poker.onPoke(() => engine.pokeNow());
+   poker.onHealth((h) => engine.setCadence(h ? cfg.pollIdleMs : cfg.pollMs));
+@@ -2186,7 +2184,9 @@ const makeSession: SessionFactory = (name, endpoint, isPrimary) => {
+   if (surface !== undefined) engine.liftScreenAsks((paneId) => surface.askOnScreen(paneId));
+   if (surface !== undefined) {
+     engine.onUpdate((s) => {
+-      void surface.observe(s.agents).then(() => {
++      const read = new Set(s.agents.filter((agent) => engine.readsPane(agent.paneId)).map((agent) => agent.paneId));
++      void surface.observe(s.agents, (agent) => read.has(agent.paneId)).then(() => {
++        if (engine.unwatched() && s.agents.some((agent) => read.has(agent.paneId) && agent.status !== "blocked" && surface.askOnScreen(agent.paneId))) engine.pokeNow();
+         // A pane where an agent is starting: once the poll's read finds its input box, the launch window
+         // ends, unless a send's probe already went unseen in that box (it is drawn but reads no keys).
+         for (const agent of s.agents) {
+diff --git a/bridge/journal/claude-pid.test.ts b/bridge/journal/claude-pid.test.ts
+new file mode 100644
+index 000000000..2dff28513
+--- /dev/null
++++ b/bridge/journal/claude-pid.test.ts
+@@ -0,0 +1,142 @@
++import { describe, expect, test } from "bun:test";
++
++import {
++  ClaudePidSessions,
++  claudePidRecordDirs,
++  normalizeProcessStart,
++  parseClaudePidRecord,
++  processStartUtc,
++  type ProcessStartOf,
++  type ReadText,
++} from "./claude-pid.ts";
++
++const SESSION = "4af98971-ee53-48f4-a493-cf8611b64b8b";
++const OTHER = "ca7d7e1b-a296-4a73-a098-b41a249c1bbf";
++const START = "Tue Nov 24 02:12:58 2026";
++const DIR = "/h/.claude/sessions";
++const RECORD = `${DIR}/64356.json`;
++
++function recordText(fields: Record<string, string | number>): string {
++  return JSON.stringify({ pid: 64356, sessionId: SESSION, procStart: START, kind: "interactive", ...fields });
++}
++
++function files(entries: ReadonlyMap<string, string>): ReadText {
++  return (path) => Promise.resolve(entries.get(path) ?? null);
++}
++
++interface StartCounter {
++  readonly startOf: ProcessStartOf;
++  readonly asked: number[];
++}
++
++function counting(start: string | null): StartCounter {
++  const asked: number[] = [];
++  return {
++    asked,
++    startOf: (pid) => {
++      asked.push(pid);
++      return Promise.resolve(start);
++    },
++  };
++}
++
++describe("claudePidRecordDirs", () => {
++  test("each Claude projects root has its pid records in its config dir, once", () => {
++    expect(claudePidRecordDirs(["/h/.claude/projects", " /h/.claude-work/projects ", "", "/h/.claude/projects"], "/h")).toEqual([
++      "/h/.claude/sessions",
++      "/h/.claude-work/sessions",
++    ]);
++  });
++
++  test("a root that is no projects folder, or no root at all, reads the home profile's pid records", () => {
++    expect(claudePidRecordDirs(["/srv/logs"], "/h")).toEqual(["/h/.claude/sessions"]);
++    expect(claudePidRecordDirs([], "/h")).toEqual(["/h/.claude/sessions"]);
++    expect(claudePidRecordDirs([""], "/h")).toEqual(["/h/.claude/sessions"]);
++  });
++});
++
++describe("parseClaudePidRecord", () => {
++  test("a record of this pid names its session and its process start, whatever else Claude writes in it", () => {
++    expect(parseClaudePidRecord(recordText({ status: "idle", entrypoint: "cli" }), 64356)).toEqual({ sessionId: SESSION, procStart: START });
++  });
++
++  test("a record of another pid, a malformed session id, no start time, or text that is not JSON names nothing", () => {
++    expect(parseClaudePidRecord(recordText({}), 64357)).toBeNull();
++    expect(parseClaudePidRecord(recordText({ sessionId: "../../etc/passwd" }), 64356)).toBeNull();
++    expect(parseClaudePidRecord(recordText({ procStart: " " }), 64356)).toBeNull();
++    expect(parseClaudePidRecord('{"pid":', 64356)).toBeNull();
++  });
++
++  test("process start text compares with its spacing collapsed", () => {
++    expect(normalizeProcessStart("Tue Nov  3 02:12:58 2026    \n")).toBe("Tue Nov 3 02:12:58 2026");
++  });
++});
++
++describe("ClaudePidSessions", () => {
++  test("a record whose process started when the record says names its session", async () => {
++    const { startOf } = counting(START);
++    const sessions = new ClaudePidSessions([DIR], startOf, files(new Map([[RECORD, recordText({})]])));
++    expect(await sessions.sessionFor(64356)).toEqual({ kind: "id", value: SESSION });
++  });
++
++  test("a pid reused by a process that started at another time is not trusted", async () => {
++    const { startOf } = counting("Tue Nov 24 05:20:43 2026");
++    const sessions = new ClaudePidSessions([DIR], startOf, files(new Map([[RECORD, recordText({})]])));
++    expect(await sessions.sessionFor(64356)).toBeNull();
++  });
++
++  test("a missing or garbled pid record names nothing and never asks for the process start", async () => {
++    const { startOf, asked } = counting(START);
++    expect(await new ClaudePidSessions([DIR], startOf, files(new Map())).sessionFor(64356)).toBeNull();
++    expect(await new ClaudePidSessions([DIR], startOf, files(new Map([[RECORD, '{"pid":']]))).sessionFor(64356)).toBeNull();
++    expect(asked).toEqual([]);
++  });
++
++  test("a process whose start cannot be read names nothing and is asked only once", async () => {
++    const { startOf, asked } = counting(null);
++    const sessions = new ClaudePidSessions([DIR], startOf, files(new Map([[RECORD, recordText({})]])));
++    expect(await sessions.sessionFor(64356)).toBeNull();
++    expect(await sessions.sessionFor(64356)).toBeNull();
++    expect(asked).toEqual([64356]);
++  });
++
++  test("a later config dir answers when the first holds no valid record for the pid", async () => {
++    const second = "/h/.claude-work/sessions";
++    const { startOf } = counting(START);
++    const read = files(new Map([[RECORD, recordText({ pid: 1 })], [`${second}/64356.json`, recordText({ sessionId: OTHER })]]));
++    expect(await new ClaudePidSessions([DIR, second], startOf, read).sessionFor(64356)).toEqual({ kind: "id", value: OTHER });
++  });
++
++  test("the process start is read once per process, and a new session in that process is read from the file alone", async () => {
++    const { startOf, asked } = counting(START);
++    const entries = new Map([[RECORD, recordText({})]]);
++    const sessions = new ClaudePidSessions([DIR], startOf, files(entries));
++    await sessions.sessionFor(64356);
++    entries.set(RECORD, recordText({ sessionId: OTHER }));
++    expect(await sessions.sessionFor(64356)).toEqual({ kind: "id", value: OTHER });
++    expect(asked).toEqual([64356]);
++  });
++
++  test("two lookups at once share one process start read", async () => {
++    const { startOf, asked } = counting(START);
++    const sessions = new ClaudePidSessions([DIR], startOf, files(new Map([[RECORD, recordText({})]])));
++    await Promise.all([sessions.sessionFor(64356), sessions.sessionFor(64356)]);
++    expect(asked).toEqual([64356]);
++  });
++
++  test("a pid that is not a positive whole number is never read", async () => {
++    const { startOf, asked } = counting(START);
++    const sessions = new ClaudePidSessions([DIR], startOf, files(new Map()));
++    expect(await sessions.sessionFor(0)).toBeNull();
++    expect(await sessions.sessionFor(-3)).toBeNull();
++    expect(await sessions.sessionFor(1.5)).toBeNull();
++    expect(asked).toEqual([]);
++  });
++});
++
++describe("processStartUtc", () => {
++  test("this process has a start time in ps's UTC lstart form, and pid zero has none", async () => {
++    expect(await processStartUtc(process.pid)).toMatch(/^[A-Z][a-z]{2} [A-Z][a-z]{2} \d{1,2} \d{2}:\d{2}:\d{2} \d{4}$/u);
++    expect(await processStartUtc(0)).toBeNull();
++  });
++});
+diff --git a/bridge/journal/claude-pid.ts b/bridge/journal/claude-pid.ts
+new file mode 100644
+index 000000000..0004995b7
+--- /dev/null
++++ b/bridge/journal/claude-pid.ts
+@@ -0,0 +1,103 @@
++import { execFile } from "node:child_process";
++import { readFile } from "node:fs/promises";
++import { join } from "node:path";
++import { promisify } from "node:util";
++
++import { asJsonNumber, asJsonObject, asJsonString, parseJson } from "../../web/src/lib/json.ts";
++import { claudeConfigDir } from "../claude-commands.ts";
++import { isSessionId } from "./claude.ts";
++import type { AgentSessionRef } from "./types.ts";
++
++const exec = promisify(execFile);
++
++export const CLAUDE_PID_RECORDS_SUBDIR = "sessions";
++
++const VERDICT_MEMO_LIMIT = 256;
++const PS_TIMEOUT_MS = 2000;
++
++export interface ClaudePidRecord {
++  readonly sessionId: string;
++  readonly procStart: string;
++}
++
++export type ProcessStartOf = (pid: number) => Promise<string | null>;
++
++export type ReadText = (path: string) => Promise<string | null>;
++
++export function claudePidRecordDirs(projectRoots: readonly string[], home: string): string[] {
++  const roots = projectRoots.map((root) => root.trim()).filter((root) => root !== "");
++  const configDirs = roots.length > 0 ? roots.map((root) => claudeConfigDir([root], home)) : [claudeConfigDir([], home)];
++  return [...new Set(configDirs.map((dir) => join(dir, CLAUDE_PID_RECORDS_SUBDIR)))];
++}
++
++export function isProcessId(pid: number): boolean {
++  return Number.isSafeInteger(pid) && pid > 0;
++}
++
++export function normalizeProcessStart(text: string): string {
++  return text.trim().split(/\s+/u).join(" ");
++}
++
++export function parseClaudePidRecord(text: string, pid: number): ClaudePidRecord | null {
++  const record = asJsonObject(parseJson(text));
++  if (record === undefined || asJsonNumber(record.pid) !== pid) return null;
++  const sessionId = asJsonString(record.sessionId);
++  const procStart = normalizeProcessStart(asJsonString(record.procStart) ?? "");
++  if (sessionId === undefined || !isSessionId(sessionId) || procStart === "") return null;
++  return { sessionId, procStart };
++}
++
++export async function processStartUtc(pid: number): Promise<string | null> {
++  if (!isProcessId(pid)) return null;
++  try {
++    const { stdout } = await exec("ps", ["-o", "lstart=", "-p", String(pid)], {
++      timeout: PS_TIMEOUT_MS,
++      env: { ...process.env, TZ: "UTC", LC_ALL: "C" },
++    });
++    const start = normalizeProcessStart(stdout);
++    return start === "" ? null : start;
++  } catch {
++    return null;
++  }
++}
++
++async function readTextOrNull(path: string): Promise<string | null> {
++  try {
++    return await readFile(path, "utf8");
++  } catch {
++    return null;
++  }
++}
++
++export class ClaudePidSessions {
++  private readonly verdicts = new Map<string, Promise<boolean>>();
++
++  constructor(
++    private readonly dirs: readonly string[],
++    private readonly startOf: ProcessStartOf = processStartUtc,
++    private readonly read: ReadText = readTextOrNull,
++  ) {}
++
++  async sessionFor(pid: number): Promise<AgentSessionRef | null> {
++    if (!isProcessId(pid)) return null;
++    for (const dir of this.dirs) {
++      const text = await this.read(join(dir, `${String(pid)}.json`));
++      const record = text === null ? null : parseClaudePidRecord(text, pid);
++      if (record !== null && (await this.startedAt(pid, record.procStart))) return { kind: "id", value: record.sessionId };
++    }
++    return null;
++  }
++
++  private startedAt(pid: number, procStart: string): Promise<boolean> {
++    const key = `${String(pid)} ${procStart}`;
++    const known = this.verdicts.get(key);
++    if (known !== undefined) return known;
++    if (this.verdicts.size >= VERDICT_MEMO_LIMIT) this.verdicts.clear();
++    const verdict = this.startOf(pid).then(
++      (actual) => actual === procStart,
++      () => false,
++    );
++    this.verdicts.set(key, verdict);
++    return verdict;
++  }
++}
+diff --git a/bridge/mux/rex/adapter.test.ts b/bridge/mux/rex/adapter.test.ts
+index 664485555..193403e14 100644
+--- a/bridge/mux/rex/adapter.test.ts
++++ b/bridge/mux/rex/adapter.test.ts
+@@ -1,9 +1,10 @@
+ import { describe, expect, test } from "bun:test";
+ 
+-import { RexMux } from "./adapter.ts";
+-import type { MuxGridRequest } from "../types.ts";
++import { RexMux, type RexClaudeSessions } from "./adapter.ts";
++import type { MuxGridRequest, MuxSnapshot } from "../types.ts";
++import { ClaudePidSessions, type ProcessStartOf } from "../../journal/claude-pid.ts";
+ import type { RexExec, RexRunResult, RexStreamClient, RexStreamHandlers } from "./exec.ts";
+-import { FakeRex } from "./fixture.ts";
++import { FAKE_CLAUDE_PID, FAKE_CLAUDE_SESSION, FakeRex, fakeClaudeSessions } from "./fixture.ts";
+ 
+ /** The fake server, with every argv the adapter sent written down. */
+ class RecordingRex implements RexExec {
+@@ -87,6 +88,7 @@ describe("an id rex did not hand out is gone before any rex call", () => {
+       await adapter.typeText(id, "hi"),
+       await adapter.writeKeys(id, ["Enter"]),
+       await adapter.closePane(id),
++      await adapter.renamePane(id, "deploy"),
+     ];
+     for (const answer of answers) expect(answer).toMatchObject({ ok: false, reason: "gone" });
+     expect(rex.calls).toEqual([]);
+@@ -336,3 +338,316 @@ describe("a multi-byte character across the tail offset", () => {
+     expect(tail.value.truncated).toBe(true);
+   });
+ });
++
++class NoServerRex implements RexExec {
++  readonly calls: string[][] = [];
++  run(args: readonly string[]): Promise<RexRunResult> {
++    this.calls.push([...args]);
++    return Promise.resolve({ code: 4, stdout: "", stderr: "Error: no Rex server is running at /run/user/1000/rex/server.sock, and autostart is disabled\n" });
++  }
++  events(): RexStreamClient {
++    return { kill: () => undefined };
++  }
++}
++
++describe("a block that reported no status is named from its foreground process", () => {
++  async function paneRunning(name: string, argv0?: string) {
++    const fake = new FakeRex();
++    const adapter = new RexMux(fake);
++    const pane = (await adapter.snapshot()).panes.find((p) => p.agent === "shell" && p.alive)!;
++    fake.runInForeground(pane.paneId, name, argv0);
++    return { fake, adapter, pane: (await adapter.snapshot()).panes.find((p) => p.paneId === pane.paneId)! };
++  }
++
++  test("claude in the foreground with no record reads as a claude agent of unknown status", async () => {
++    const { pane } = await paneRunning("claude");
++    expect(pane.agent).toBe("claude");
++    expect(pane.status).toBe("unknown");
++  });
++
++  test("a claude binary named by its version is named by the last part of its argv0", async () => {
++    const { pane } = await paneRunning("2.1.327", "/home/rex/.local/bin/claude");
++    expect(pane.agent).toBe("claude");
++    expect(pane.foregroundCommand).toBe("2.1.327");
++  });
++
++  test("fish in the foreground stays a shell", async () => {
++    const { pane } = await paneRunning("fish", "-fish");
++    expect(pane.agent).toBe("shell");
++    expect(pane.status).toBe("unknown");
++  });
++
++  test("Claude Code whose records are gone, as after a Rex server restart, still reads as claude", async () => {
++    const fake = new FakeRex();
++    const adapter = new RexMux(fake);
++    const claude = (await adapter.snapshot()).panes.find((p) => p.agent === "claude")!;
++    fake.dropStatus(claude.paneId);
++    const after = (await adapter.snapshot()).panes.find((p) => p.paneId === claude.paneId)!;
++    expect(after.agent).toBe("claude");
++    expect(after.status).toBe("unknown");
++  });
++
++  test("a record from the program wins over the foreground's name", async () => {
++    const fake = new FakeRex();
++    const adapter = new RexMux(fake);
++    const claude = (await adapter.snapshot()).panes.find((p) => p.agent === "claude")!;
++    fake.runInForeground(claude.paneId, "codex");
++    const after = (await adapter.snapshot()).panes.find((p) => p.paneId === claude.paneId)!;
++    expect(after.agent).toBe("claude");
++    expect(after.status).toBe("working");
++  });
++
++  test("a record the block's own shell forged does not hide the agent in the foreground", async () => {
++    const { fake, adapter, pane } = await paneRunning("claude");
++    fake.forgeStatusFromShell(pane.paneId, "idle", "codex");
++    const after = (await adapter.snapshot()).panes.find((p) => p.paneId === pane.paneId)!;
++    expect(after.agent).toBe("claude");
++    expect(after.status).toBe("unknown");
++  });
++});
++
++describe("a snapshot is one rex do script", () => {
++  async function herd() {
++    const fake = new FakeRex();
++    fake.addTerminals(21);
++    const rex = new RecordingRex(fake);
++    const lines: string[] = [];
++    const adapter = new RexMux(rex, { log: (line) => lines.push(line) });
++    await adapter.snapshot();
++    rex.calls.length = 0;
++    return { fake, rex, adapter, lines };
++  }
++
++  test("two sessions with 26 blocks cost one rex call", async () => {
++    const { rex, adapter } = await herd();
++    expect((await adapter.snapshot()).panes.length).toBe(26);
++    expect(rex.calls).toEqual([["do", "--json", "-"]]);
++  });
++
++  test("when the script fails, the herd is read call by call: one ls, two calls per session, three per block", async () => {
++    const { fake, rex, adapter } = await herd();
++    fake.scriptFailure = "refused";
++    expect((await adapter.snapshot()).panes.length).toBe(26);
++    expect(rex.calls[0]).toEqual(["do", "--json", "-"]);
++    expect(rex.calls.length - 1).toBe(1 + 2 * 2 + 3 * 26);
++  });
++
++  test("the script and the call-by-call read give the same snapshot", async () => {
++    const { fake, adapter } = await herd();
++    const scripted = await adapter.snapshot();
++    fake.scriptFailure = "refused";
++    expect(await adapter.snapshot()).toEqual(scripted);
++  });
++
++  test("a claude block with no record reads the same through the script and call by call", async () => {
++    const { fake, adapter } = await herd();
++    const shell = (await adapter.snapshot()).panes.find((p) => p.agent === "shell" && p.alive)!;
++    fake.runInForeground(shell.paneId, "2.1.327", "claude");
++    const scripted = await adapter.snapshot();
++    fake.scriptFailure = "refused";
++    expect(await adapter.snapshot()).toEqual(scripted);
++    expect(scripted.panes.find((p) => p.paneId === shell.paneId)?.agent).toBe("claude");
++  });
++
++  test("a failing script is logged once per failure streak", async () => {
++    const { fake, adapter, lines } = await herd();
++    fake.scriptFailure = "refused";
++    await adapter.snapshot();
++    await adapter.snapshot();
++    await adapter.snapshot();
++    expect(lines).toEqual([
++      "[mux] the Rex snapshot script failed (<stdin>:2: attempt to call a nil value (field 'call')), so Rex is read one call at a time until it answers again",
++    ]);
++    fake.scriptFailure = null;
++    await adapter.snapshot();
++    fake.scriptFailure = "garbled";
++    await adapter.snapshot();
++    expect(lines.length).toBe(2);
++    expect(lines[1]).toContain("unreadable output from the rex snapshot script");
++  });
++
++  test("with no Rex server the snapshot is unreachable after the one script call", async () => {
++    const rex = new NoServerRex();
++    const lines: string[] = [];
++    const adapter = new RexMux(rex, { log: (line) => lines.push(line) });
++    await expect(adapter.snapshot()).rejects.toThrow("no Rex server is running");
++    expect(rex.calls).toEqual([["do", "--json", "-"]]);
++    expect(lines).toEqual([]);
++  });
++});
++
++describe("a Claude pane's session comes from Claude's own pid record", () => {
++  const SECOND_SESSION = "ca7d7e1b-a296-4a73-a098-b41a249c1bbf";
++  const RECORD_OWNER_PID = 7001;
++  const FOREGROUND_PID = 7002;
++
++  function askingSessions(sessions: ReadonlyMap<number, string>) {
++    const asked: number[] = [];
++    const inner = fakeClaudeSessions(sessions);
++    const claudeSessions: RexClaudeSessions = {
++      sessionFor: (pid) => {
++        asked.push(pid);
++        return inner.sessionFor(pid);
++      },
++    };
++    return { asked, claudeSessions };
++  }
++
++  async function paneIds(fake: FakeRex) {
++    const panes = (await new RexMux(fake).snapshot()).panes;
++    return { claude: panes.find((p) => p.agent === "claude")!.paneId, shell: panes.find((p) => p.agent === "shell" && p.alive)!.paneId };
++  }
++
++  function sessionsByPane(snapshot: MuxSnapshot) {
++    return snapshot.panes.flatMap((p) => (p.agentSession === undefined ? [] : [[p.paneId, p.agentSession.value]]));
++  }
++
++  test("the pid that wrote the status record is looked up, and its session lands on that pane alone", async () => {
++    const fake = new FakeRex();
++    const { claude } = await paneIds(fake);
++    fake.reportStatusFrom(claude, RECORD_OWNER_PID);
++    const { asked, claudeSessions } = askingSessions(new Map([[RECORD_OWNER_PID, SECOND_SESSION], [FAKE_CLAUDE_PID, FAKE_CLAUDE_SESSION]]));
++    const snapshot = await new RexMux(fake, { claudeSessions }).snapshot();
++    expect(asked).toEqual([RECORD_OWNER_PID]);
++    expect(sessionsByPane(snapshot)).toEqual([[claude, SECOND_SESSION]]);
++  });
++
++  test("a Claude pane that reported no status is looked up by its foreground pid", async () => {
++    const fake = new FakeRex();
++    const { claude, shell } = await paneIds(fake);
++    fake.runInForeground(shell, "2.1.327", "claude", FOREGROUND_PID);
++    const { asked, claudeSessions } = askingSessions(new Map([[FAKE_CLAUDE_PID, FAKE_CLAUDE_SESSION], [FOREGROUND_PID, SECOND_SESSION]]));
++    const snapshot = await new RexMux(fake, { claudeSessions }).snapshot();
++    expect(asked.toSorted((a, b) => a - b)).toEqual([FAKE_CLAUDE_PID, FOREGROUND_PID]);
++    expect(snapshot.panes.find((p) => p.paneId === shell)?.agentSession).toEqual({ kind: "id", value: SECOND_SESSION });
++    expect(snapshot.panes.find((p) => p.paneId === claude)?.agentSession).toEqual({ kind: "id", value: FAKE_CLAUDE_SESSION });
++  });
++
++  test("a pid record left by an earlier process with the same pid, or a garbled one, names no session", async () => {
++    const dir = "/h/.claude/sessions";
++    const path = `${dir}/${String(FAKE_CLAUDE_PID)}.json`;
++    const start = "Tue Nov 24 02:12:58 2026";
++    const records = new Map([[path, JSON.stringify({ pid: FAKE_CLAUDE_PID, sessionId: FAKE_CLAUDE_SESSION, procStart: start })]]);
++    const read = (file: string) => Promise.resolve(records.get(file) ?? null);
++    const claudeSessionWhen = async (startOf: ProcessStartOf) => {
++      const snapshot = await new RexMux(new FakeRex(), { claudeSessions: new ClaudePidSessions([dir], startOf, read) }).snapshot();
++      return snapshot.panes.find((p) => p.agent === "claude")?.agentSession;
++    };
++    expect(await claudeSessionWhen(() => Promise.resolve(start))).toEqual({ kind: "id", value: FAKE_CLAUDE_SESSION });
++    expect(await claudeSessionWhen(() => Promise.resolve("Tue Nov 24 05:20:43 2026"))).toBeUndefined();
++    records.set(path, '{"pid":');
++    expect(await claudeSessionWhen(() => Promise.resolve(start))).toBeUndefined();
++  });
++
++  test("a lookup that fails leaves every pane without a session, and the snapshot still answers", async () => {
++    const claudeSessions: RexClaudeSessions = { sessionFor: () => Promise.reject(new Error("unreadable")) };
++    const snapshot = await new RexMux(new FakeRex(), { claudeSessions }).snapshot();
++    expect(snapshot.panes.some((p) => p.agent === "claude")).toBe(true);
++    expect(sessionsByPane(snapshot)).toEqual([]);
++  });
++
++  test("the script and the call-by-call read name the same sessions, and the lookup adds no rex call", async () => {
++    const fake = new FakeRex();
++    fake.addTerminals(21);
++    const { shell } = await paneIds(fake);
++    fake.runInForeground(shell, "2.1.327", "claude", FOREGROUND_PID);
++    const rex = new RecordingRex(fake);
++    const lines: string[] = [];
++    const { claudeSessions } = askingSessions(new Map([[FAKE_CLAUDE_PID, FAKE_CLAUDE_SESSION], [FOREGROUND_PID, SECOND_SESSION]]));
++    const adapter = new RexMux(rex, { claudeSessions, log: (line) => lines.push(line) });
++    await adapter.snapshot();
++    rex.calls.length = 0;
++    const scripted = await adapter.snapshot();
++    expect(rex.calls).toEqual([["do", "--json", "-"]]);
++    expect(sessionsByPane(scripted)).toHaveLength(2);
++    fake.scriptFailure = "refused";
++    expect(await adapter.snapshot()).toEqual(scripted);
++  });
++
++  test("an adapter that reads Claude's pid records declares agentSessionRef, and one that does not leaves it undeclared", async () => {
++    const reading = new RexMux(new FakeRex(), { claudeSessions: fakeClaudeSessions() });
++    const blind = new RexMux(new FakeRex());
++    expect(reading.capabilities.supports.agentSessionRef).toBe(true);
++    expect(blind.capabilities.supports.agentSessionRef).toBe(false);
++    expect(reading.capabilities.notes.agentSessionRef).toBeUndefined();
++    expect(sessionsByPane(await blind.snapshot())).toEqual([]);
++  });
++});
++
++describe("a pane rename sets the block's label, and only a name somebody chose reads as paneLabel", () => {
++  function paneIn(snapshot: MuxSnapshot, paneId: string) {
++    return snapshot.panes.find((p) => p.paneId === paneId);
++  }
++
++  test("renamePane is declared, with no note declining it", () => {
++    const { adapter } = world();
++    expect(adapter.capabilities.supports.renamePane).toBe(true);
++    expect(adapter.capabilities.notes.renamePane).toBeUndefined();
++  });
++
++  test("a rename sends the pane's session, then `--`, then the block id and the label", async () => {
++    const { adapter, rex } = world();
++    const pane = (await adapter.snapshot()).panes[0]!;
++    rex.calls.length = 0;
++    expect((await adapter.renamePane(pane.paneId, "deploy")).ok).toBe(true);
++    expect(rex.calls.filter((argv) => argv[0] === "block" && argv[1] === "rename")).toEqual([
++      ["block", "rename", "-s", pane.spaceId, "--", pane.paneId, "deploy"],
++    ]);
++    expect(paneIn(await adapter.snapshot(), pane.paneId)?.paneLabel).toBe("deploy");
++  });
++
++  test("a label like --help is the pane's label, never a rex option", async () => {
++    const { adapter } = world();
++    const pane = (await adapter.snapshot()).panes[0]!;
++    expect((await adapter.renamePane(pane.paneId, "--help")).ok).toBe(true);
++    expect(paneIn(await adapter.snapshot(), pane.paneId)?.paneLabel).toBe("--help");
++  });
++
++  test("clearing a label sends an empty one, and rex's default it puts back reads as no label", async () => {
++    const { adapter, rex } = world();
++    const pane = (await adapter.snapshot()).panes[0]!;
++    await adapter.renamePane(pane.paneId, "deploy");
++    expect((await adapter.renamePane(pane.paneId, null)).ok).toBe(true);
++    expect(rex.calls.findLast((argv) => argv[0] === "block" && argv[1] === "rename")).toEqual([
++      "block", "rename", "-s", pane.spaceId, "--", pane.paneId, "",
++    ]);
++    expect(paneIn(await adapter.snapshot(), pane.paneId)?.paneLabel).toBeUndefined();
++  });
++
++  test("rex's own labels, shell and Block with the id's last 8, read as no label", async () => {
++    const fake = new FakeRex();
++    const adapter = new RexMux(fake);
++    const [fresh, cleared] = (await adapter.snapshot()).panes;
++    await fake.renameOutOfBand(cleared!.paneId, `Block ${cleared!.paneId.slice(-8)}`);
++    const after = await adapter.snapshot();
++    expect(paneIn(after, fresh!.paneId)?.paneLabel).toBeUndefined();
++    expect(paneIn(after, cleared!.paneId)?.paneLabel).toBeUndefined();
++  });
++
++  test("a label the operator gave the block in a Rex app shows as paneLabel", async () => {
++    const fake = new FakeRex();
++    const adapter = new RexMux(fake);
++    const pane = (await adapter.snapshot()).panes[0]!;
++    await fake.renameOutOfBand(pane.paneId, "build");
++    expect(paneIn(await adapter.snapshot(), pane.paneId)?.paneLabel).toBe("build");
++  });
++
++  test("a labelled pane still costs one rex call per snapshot", async () => {
++    const { adapter, rex } = world();
++    const pane = (await adapter.snapshot()).panes[0]!;
++    await adapter.renamePane(pane.paneId, "deploy");
++    rex.calls.length = 0;
++    await adapter.snapshot();
++    expect(rex.calls).toEqual([["do", "--json", "-"]]);
++  });
++
++  test("renaming a pane that has ended answers gone and sends no rename", async () => {
++    const fake = new FakeRex();
++    const rex = new RecordingRex(fake);
++    const adapter = new RexMux(rex);
++    const pane = (await adapter.snapshot()).panes[0]!;
++    await fake.endPane(pane.paneId);
++    expect(await adapter.renamePane(pane.paneId, "deploy")).toMatchObject({ ok: false, reason: "gone" });
++    expect(rex.calls.some((argv) => argv[0] === "block" && argv[1] === "rename")).toBe(false);
++  });
++});
+diff --git a/bridge/mux/rex/adapter.ts b/bridge/mux/rex/adapter.ts
+index dd346f58d..19597a6a8 100644
+--- a/bridge/mux/rex/adapter.ts
++++ b/bridge/mux/rex/adapter.ts
+@@ -33,9 +33,13 @@
+ // active one, and it is that window's focused block. With no Rex app attached, which is every
+ // headless server, no pane is focused, and that is the honest answer (MuxPane.focused).
+ 
++import { homedir } from "node:os";
++
+ import { MUX_AGENT_NAMES } from "../agents.ts";
+ import type { AgentStatus } from "../../types.ts";
+-import { declareCapabilities } from "../capabilities.ts";
++import { ClaudePidSessions, claudePidRecordDirs } from "../../journal/claude-pid.ts";
++import type { AgentSessionRef } from "../../journal/types.ts";
++import { declareCapabilities, type MuxCapability, type MuxCapabilityDeclaration } from "../capabilities.ts";
+ import type { MuxAdapterFactory, MuxTarget } from "../registry.ts";
+ import {
+   muxAck,
+@@ -76,6 +80,8 @@ import { REX_UNSENDABLE_KEYS, toRexKey } from "./keys.ts";
+ import { REX_LOGO_SVG } from "./logo.ts";
+ import { rexBeaconMatcher } from "./markers.ts";
+ import {
++  firstLine,
++  isDefaultBlockLabel,
+   isDefaultWindowLabel,
+   keepSgrOnly,
+   parseClientCount,
+@@ -95,20 +101,29 @@ import {
+   stripEscapes,
+   untestedRevisionNote,
+   type RexBlobPart,
++  type RexBlockFacts,
+   type RexCreated,
+   type RexFormatted,
+   type RexProcess,
++  type RexScriptedSession,
+   type RexSession,
+   type RexStatusRecord,
+   type RexView,
+ } from "./protocol.ts";
+-import { RexWatch } from "./watch.ts";
++import { RexScripts, type RexScriptOutcome } from "./script.ts";
++import { REAL_CLOCK, RexWatch } from "./watch.ts";
+ 
+ export const REX_MUX = "rex";
+ 
+ /** `MuxTarget.options` key carrying the rex binary's absolute path. Opaque to the registry, by rule. */
+ export const REX_BINARY_OPTION = "rexBin";
+ 
++export const REX_CLAUDE_ROOTS_OPTION = "claudeRoots";
++
++export interface RexClaudeSessions {
++  sessionFor(pid: number): Promise<AgentSessionRef | null>;
++}
++
+ /** Per-call budget when the target names none. */
+ export const DEFAULT_REX_TIMEOUT_MS = 5000;
+ 
+@@ -130,6 +145,7 @@ const FALLBACK_LOG_EVERY_MS = 10 * 60_000;
+ export interface RexMuxOptions {
+   readonly log?: (line: string) => void;
+   readonly now?: () => number;
++  readonly claudeSessions?: RexClaudeSessions;
+ }
+ 
+ const TAIL_BYTES_PER_ROW = 512;
+@@ -203,19 +219,32 @@ interface PaneAgent {
+  * record is not read: an agent started from the shell has a pid of its own, and an agent that is the
+  * block's program is not a login shell.
+  */
+-function agentOf(allRecords: readonly RexStatusRecord[], loginShellPid: number | null): PaneAgent {
+-  const records = allRecords.filter((record) => loginShellPid === null || record.ownerPid !== loginShellPid);
+-  const root = records.find((record) => record.id === "") ?? records[0];
+-  const agent = root ? AGENT_BY_APP.get(root.app.trim().toLowerCase()) : undefined;
+-  if (!root || agent === undefined) return { agent: "shell", status: "unknown" };
+-  return { agent, status: agentStatus(root.state) };
++function reportedRoot(fact: RexBlockFacts): RexStatusRecord | undefined {
++  const { loginShellPid } = fact.process;
++  const records = fact.records.filter((record) => loginShellPid === null || record.ownerPid !== loginShellPid);
++  return records.find((record) => record.id === "") ?? records[0];
+ }
+ 
+-/** What the per-block reads found, for one terminal block. */
+-interface BlockFacts {
+-  readonly process: RexProcess;
+-  readonly records: readonly RexStatusRecord[];
+-  readonly title: string;
++function agentOf(fact: RexBlockFacts): PaneAgent {
++  const root = reportedRoot(fact);
++  const reportedApp = root?.app.trim().toLowerCase() ?? "";
++  if (root !== undefined && reportedApp !== "") {
++    const reported = AGENT_BY_APP.get(reportedApp);
++    return reported === undefined ? { agent: "shell", status: "unknown" } : { agent: reported, status: agentStatus(root.state) };
++  }
++  return { agent: foregroundAgent(fact.process) ?? "shell", status: "unknown" };
++}
++
++function claudePidOf(fact: RexBlockFacts): number | null {
++  if (agentOf(fact).agent !== "claude") return null;
++  const root = reportedRoot(fact);
++  const recordOwner = root !== undefined && root.app.trim() !== "" ? root.ownerPid : null;
++  return recordOwner ?? fact.process.foregroundPid;
++}
++
++function foregroundAgent(running: RexProcess): string | undefined {
++  const argv0Name = running.foregroundArgv0.slice(running.foregroundArgv0.lastIndexOf("/") + 1);
++  return [running.foreground ?? "", argv0Name].map((name) => AGENT_BY_APP.get(name.trim().toLowerCase())).find((agent) => agent !== undefined);
+ }
+ 
+ /** One session's whole answer: its view, whether anyone is attached, and every terminal's facts. */
+@@ -223,7 +252,7 @@ interface SessionReading {
+   readonly session: RexSession;
+   readonly view: RexView;
+   readonly attached: boolean;
+-  readonly facts: ReadonlyMap<string, BlockFacts>;
++  readonly facts: ReadonlyMap<string, RexBlockFacts>;
+ }
+ 
+ interface RevisionEntry {
+@@ -231,38 +260,41 @@ interface RevisionEntry {
+   variants: Map<string, string>;
+ }
+ 
+-export class RexMux implements MuxAdapter {
+-  readonly mux = REX_MUX;
+-  readonly logo = REX_LOGO_SVG;
++const REX_SUPPORTED: readonly MuxCapability[] = [
++  "paneGrid",
++  "gridScrollback",
++  "agentDetection",
++  "typeText",
++  "sendKeys",
++  "renamePane",
++  "closePane",
++  "createTab",
++  "renameTab",
++  "closeTab",
++  "createSpace",
++  "pushTopologyEvents",
++  "pushPaneEvents",
++];
+ 
+-  readonly capabilities = declareCapabilities({
+-    supports: [
+-      "paneGrid",
+-      "gridScrollback",
+-      "agentDetection",
+-      "typeText",
+-      "sendKeys",
+-      "closePane",
+-      "createTab",
+-      "renameTab",
+-      "closeTab",
+-      "createSpace",
+-      "pushTopologyEvents",
+-      "pushPaneEvents",
+-    ],
++function rexCapabilities(namesClaudeSessions: boolean): MuxCapabilityDeclaration {
++  return declareCapabilities({
++    supports: namesClaudeSessions ? [...REX_SUPPORTED, "agentSessionRef"] : REX_SUPPORTED,
+     spaces: "many",
+     topologyLatency: { kind: "push" },
+     unsupportedKeys: [...REX_UNSENDABLE_KEYS],
+     notes: {
+-      renamePane:
+-        "Rex blocks carry a label, but Rex fills it with its own defaults (`shell`, `Block <id>`), so a name the operator chose cannot be told from one Rex chose. Not declared until it can.",
+-      agentSessionRef:
+-        "Rex keeps an agent's status, not its conversation id. With `collie hooks install claude`, the hooks name the session.",
+       listSessions: "A Rex server holds every session; one adapter reads them all as spaces.",
+       setFocus:
+         "`rex focus` moves a session's active window and block, but a screen follows only where a Rex app shows that session, and Rex has no screen client on Linux. Never probed with a Rex app attached, so not declared until it is.",
+     },
+   });
++}
++
++export class RexMux implements MuxAdapter {
++  readonly mux = REX_MUX;
++  readonly logo = REX_LOGO_SVG;
++
++  readonly capabilities: MuxCapabilityDeclaration;
+ 
+   private readonly revisions = new Map<string, RevisionEntry>();
+   /** Whether the server's API revision was asked: once per adapter, on the first good snapshot. */
+@@ -275,6 +307,8 @@ export class RexMux implements MuxAdapter {
+   private fallbacksUnlogged = 0;
+   private readonly log: (line: string) => void;
+   private readonly now: () => number;
++  private readonly scripts: RexScripts;
++  private readonly claudeSessions: RexClaudeSessions | undefined;
+ 
+   constructor(
+     private readonly exec: RexExec,
+@@ -282,6 +316,9 @@ export class RexMux implements MuxAdapter {
+   ) {
+     this.log = options.log ?? ((line) => console.log(line));
+     this.now = options.now ?? Date.now;
++    this.scripts = new RexScripts(exec, this.log);
++    this.claudeSessions = options.claudeSessions;
++    this.capabilities = rexCapabilities(options.claudeSessions !== undefined);
+   }
+ 
+   async reachable(): Promise<boolean> {
+@@ -488,8 +525,15 @@ export class RexMux implements MuxAdapter {
+     return muxAck();
+   }
+ 
+-  async renamePane(_paneId: string, _label: string | null): Promise<MuxAck> {
+-    return muxUnsupported("renamePane", "Rex fills a block's label with its own defaults, so an operator's name cannot be told from one");
++  async renamePane(paneId: string, label: string | null): Promise<MuxAck> {
++    if (!isRexId("block", paneId)) return notRexId("block", paneId);
++    const looked = await this.attemptSnapshot();
++    if (!looked.ok) return looked;
++    const pane = looked.value.panes.find((p) => p.paneId === paneId);
++    if (!pane) return muxGone(`pane ${paneId} is gone`);
++    const res = await this.attemptRun(["block", "rename", "-s", pane.spaceId, "--", paneId, label ?? ""]);
++    if (!res.ok) return res;
++    return muxAck();
+   }
+ 
+   // Every positional that names something goes after `--`: an id from the phone's URL or a label it
+@@ -572,18 +616,29 @@ export class RexMux implements MuxAdapter {
+   }
+ 
+   watch(options: MuxWatchOptions): MuxSubscription {
+-    return new RexWatch(this.exec, options);
++    return new RexWatch(this.exec, options, REAL_CLOCK, this.scripts);
+   }
+ 
+   // ── the snapshot ──────────────────────────────────────────────────────────────────────────────
+ 
+-  /**
+-   * The snapshot as an outcome, so a write that must look first answers `unreachable` like any other
+-   * write and never throws past the port. One `ls`, then per session its view and its clients, then
+-   * per terminal block its process, its status records and its title — every one a short `rex` call
+-   * (about 20 ms each, probed), the per-block ones run a few at a time.
+-   */
+   private async attemptSnapshot(): Promise<MuxOutcome<MuxSnapshot>> {
++    let scripted: RexScriptOutcome<RexScriptedSession[]>;
++    try {
++      scripted = await this.scripts.snapshot();
++    } catch (err) {
++      return muxUnreachable(err instanceof Error ? err.message : String(err));
++    }
++    if (scripted.kind === "unreachable") return refusalFor(scripted.result);
++    if (scripted.kind === "fallback") return this.attemptSnapshotCallByCall();
++    const readings: SessionReading[] = [];
++    for (const { session, view, refusal, attached, facts } of scripted.value) {
++      if (view === null) return muxRefused(refusal);
++      readings.push({ session, view, attached, facts });
++    }
++    return muxOk(buildSnapshot(readings, await this.claudeSessionsOf(readings)));
++  }
++
++  private async attemptSnapshotCallByCall(): Promise<MuxOutcome<MuxSnapshot>> {
+     const listed = await this.attemptRun(["ls", "--json", "--short=false"]);
+     if (!listed.ok) return listed;
+     let sessions: RexSession[];
+@@ -615,12 +670,32 @@ export class RexMux implements MuxAdapter {
+       const facts = await this.readBlocks(terminals.map((b) => b.blockId));
+       readings.push({ session, view, attached, facts });
+     }
+-    return muxOk(buildSnapshot(readings));
++    return muxOk(buildSnapshot(readings, await this.claudeSessionsOf(readings)));
++  }
++
++  private async claudeSessionsOf(readings: readonly SessionReading[]): Promise<Map<string, AgentSessionRef>> {
++    const sessions = new Map<string, AgentSessionRef>();
++    const lookup = this.claudeSessions;
++    if (lookup === undefined) return sessions;
++    const lookups: { readonly blockId: string; readonly pid: number }[] = [];
++    for (const { facts } of readings) {
++      for (const [blockId, fact] of facts) {
++        const pid = claudePidOf(fact);
++        if (pid !== null) lookups.push({ blockId, pid });
++      }
++    }
++    await Promise.all(
++      lookups.map(async ({ blockId, pid }) => {
++        const session = await lookup.sessionFor(pid).catch(() => null);
++        if (session !== null) sessions.set(blockId, session);
++      }),
++    );
++    return sessions;
+   }
+ 
+   /** Each block's process, status records and title. A block that vanished mid-read is left out. */
+-  private async readBlocks(blockIds: readonly string[]): Promise<Map<string, BlockFacts>> {
+-    const facts = new Map<string, BlockFacts>();
++  private async readBlocks(blockIds: readonly string[]): Promise<Map<string, RexBlockFacts>> {
++    const facts = new Map<string, RexBlockFacts>();
+     let next = 0;
+     const worker = async (): Promise<void> => {
+       while (next < blockIds.length) {
+@@ -744,7 +819,7 @@ export class RexMux implements MuxAdapter {
+ }
+ 
+ /** Sessions, windows and terminal blocks, as the contract's spaces, tabs and panes. */
+-function buildSnapshot(readings: readonly SessionReading[]): MuxSnapshot {
++function buildSnapshot(readings: readonly SessionReading[], claudeSessions: ReadonlyMap<string, AgentSessionRef>): MuxSnapshot {
+   const spaces: MuxSpace[] = [];
+   const tabs: MuxTab[] = [];
+   const panes: MuxPane[] = [];
+@@ -763,7 +838,7 @@ function buildSnapshot(readings: readonly SessionReading[]): MuxSnapshot {
+       for (const block of window.blocks) {
+         const fact = facts.get(block.blockId);
+         if (block.creator !== REX_TERMINAL_CREATOR || fact === undefined) continue;
+-        const { agent, status } = agentOf(fact.records, fact.process.loginShellPid);
++        const { agent, status } = agentOf(fact);
+         windowPanes.push({
+           paneId: block.blockId,
+           spaceId,
+@@ -777,6 +852,8 @@ function buildSnapshot(readings: readonly SessionReading[]): MuxSnapshot {
+           alive: fact.process.alive,
+           agent,
+           status,
++          agentSession: claudeSessions.get(block.blockId),
++          paneLabel: isDefaultBlockLabel(block.blockId, block.label) ? undefined : block.label,
+           terminalTitle: fact.title.trim() || undefined,
+           foregroundCommand: fact.process.foreground ?? undefined,
+           readableLines: REX_READABLE_LINES,
+@@ -877,11 +954,6 @@ function refusalFor(result: RexRunResult): MuxRefusalOutcome {
+   return muxRefused(detail);
+ }
+ 
+-/** Rex follows an error with its usage text; the sentence is the first line. */
+-function firstLine(stderr: string): string {
+-  return (stderr.trim().split("\n")[0] ?? "").replace(/^Error:\s*/u, "").trim();
+-}
+-
+ function contentDigest(text: string): string {
+   let hash = 0x811c9dc5;
+   for (let i = 0; i < text.length; i += 1) {
+@@ -898,10 +970,14 @@ function execFor(target: MuxTarget): SpawnRexExec {
+   return new SpawnRexExec(binary, target.endpoint, target.timeoutMs || DEFAULT_REX_TIMEOUT_MS, noRexBinaryMessage(configured, candidates));
+ }
+ 
++function claudeSessionsFor(target: MuxTarget): ClaudePidSessions {
++  return new ClaudePidSessions(claudePidRecordDirs((target.options[REX_CLAUDE_ROOTS_OPTION] ?? "").split("\n"), homedir()));
++}
++
+ export const rexMuxFactory: MuxAdapterFactory = {
+   mux: REX_MUX,
+   create(target: MuxTarget) {
+-    return new RexMux(execFor(target));
++    return new RexMux(execFor(target), { claudeSessions: claudeSessionsFor(target) });
+   },
+   beaconMatcher(target: MuxTarget) {
+     return rexBeaconMatcher(REX_MUX, execFor(target));
+diff --git a/bridge/mux/rex/fixture.ts b/bridge/mux/rex/fixture.ts
+index 5c1fd913e..6aeec31f4 100644
+--- a/bridge/mux/rex/fixture.ts
++++ b/bridge/mux/rex/fixture.ts
+@@ -10,11 +10,12 @@
+ // the first split in two with Claude Code running in one half; `notes` has one window and nobody
+ // attached, so nothing in it is focused.
+ 
+-import type { JsonObject } from "../../json.ts";
++import type { AgentSessionRef } from "../../journal/types.ts";
++import type { JsonObject, JsonValue } from "../../json.ts";
+ import type { MuxConformanceFixture, MuxConformanceWorld, MuxWrite } from "../conformance.ts";
+-import { RexMux } from "./adapter.ts";
++import { RexMux, type RexClaudeSessions } from "./adapter.ts";
+ import { TIMED_OUT_CODE, timedOutMessage, type RexExec, type RexRunResult, type RexStreamClient, type RexStreamHandlers } from "./exec.ts";
+-import { REX_TERMINAL_CREATOR } from "./protocol.ts";
++import { REX_CENSUS_SCRIPT, REX_SNAPSHOT_SCRIPT, REX_TERMINAL_CREATOR } from "./protocol.ts";
+ 
+ const GREEN = "\u001b[32m";
+ const RESET = "\u001b[0m";
+@@ -26,12 +27,15 @@ const CURSOR_FORWARD = "\u001b[";
+ 
+ /** The address the fake server reports as its primary listener, and blocks carry as `REX_SERVER`. */
+ export const FAKE_REX_SERVER = "unix:///run/user/1000/rex/server.sock";
++export const FAKE_CLAUDE_PID = 6998;
++export const FAKE_CLAUDE_SESSION = "5f1d1c0e-8a3b-4c2d-9e7f-0a1b2c3d4e5f";
+ 
+ interface FakeRecord {
+   state: string;
+   app: string;
+   /** Who wrote it: the agent in the foreground (the default) or the block's own shell. */
+   owner?: "foreground" | "shell";
++  ownerPid?: number;
+ }
+ 
+ interface FakeBlock {
+@@ -39,6 +43,8 @@ interface FakeBlock {
+   label: string;
+   cwd: string;
+   foreground: string;
++  argv0: string;
++  pid: number;
+   exited: boolean;
+   title: string;
+   records: FakeRecord[];
+@@ -114,6 +120,10 @@ function flag(args: readonly string[], name: string): string | undefined {
+   return at >= 0 ? args[at + 1] : undefined;
+ }
+ 
++function luaJson(value: JsonValue): string {
++  return JSON.stringify(value, (_key: string, inner: JsonValue) => (Array.isArray(inner) && inner.length === 0 ? {} : (inner ?? undefined)));
++}
++
+ /**
+  * argv with every `-x value` / `--long value` pair and every `--flag=value` / bare `--flag` removed,
+  * as rex's parser reads it. After `--` every word is positional, unless `dash` says the verb reads
+@@ -148,6 +158,7 @@ export class FakeRex implements RexExec {
+   apiRevision = 19;
+   /** What a VT row that holds anything opens with. The real server writes `ESC [ 0 m`. */
+   vtRowStart = RESET;
++  scriptFailure: "refused" | "garbled" | null = null;
+ 
+   private sessions = new Map<string, FakeSession>();
+   private windows = new Map<string, FakeWindow>();
+@@ -177,6 +188,8 @@ export class FakeRex implements RexExec {
+       label: "shell",
+       cwd: "/home/rex",
+       foreground: "zsh",
++      argv0: "",
++      pid: 4243,
+       exited: false,
+       title: "",
+       records: [],
+@@ -203,6 +216,8 @@ export class FakeRex implements RexExec {
+       this.block(agent, {
+         cwd: "/home/rex/project",
+         foreground: "2.1.327",
++        argv0: "claude",
++        pid: FAKE_CLAUDE_PID,
+         title: "claude",
+         records: [{ state: "working", app: "claude-code" }],
+         history: ["older 1", "older 2", "older 3"],
+@@ -232,11 +247,39 @@ export class FakeRex implements RexExec {
+     if (block) block.records = [{ state, app, owner: "shell" }];
+   }
+ 
++  runInForeground(paneId: string, name: string, argv0 = name, pid?: number): void {
++    const block = this.blocks.get(paneId);
++    if (block) {
++      block.foreground = name;
++      block.argv0 = argv0;
++      if (pid !== undefined) block.pid = pid;
++    }
++  }
++
++  reportStatusFrom(paneId: string, ownerPid: number): void {
++    const block = this.blocks.get(paneId);
++    for (const record of block?.records ?? []) record.ownerPid = ownerPid;
++  }
++
++  dropStatus(paneId: string): void {
++    const block = this.blocks.get(paneId);
++    if (block) block.records = [];
++  }
++
+   fillHistory(paneId: string, lines: readonly string[]): void {
+     const block = this.blocks.get(paneId);
+     if (block) block.history = [...block.history, ...lines];
+   }
+ 
++  addTerminals(count: number): void {
++    const windows = [...this.sessions.values()].flatMap((session) => this.windows.get(session.windowIds[0] ?? "") ?? []);
++    for (let added = 0; added < count && windows.length > 0; added += 1) {
++      const id = this.mint("block");
++      this.blocks.set(id, this.block(id, {}));
++      windows[added % windows.length]?.blockIds.push(id);
++    }
++  }
++
+   /**
+    * A block's screen AND scrollback, always, padded to the terminal's rows as a real screen is. As
+    * probed: VT rows are joined by `\r\n`, each row that holds anything opens with `ESC [ 0 m`, a run
+@@ -313,6 +356,7 @@ export class FakeRex implements RexExec {
+       return { code: 4, stdout: "", stderr: `Error: no Rex server is running at ${FAKE_REX_SERVER.slice(7)}, and autostart is disabled\n` };
+     }
+     const [verb, sub] = args;
++    if (verb === "do") return this.runScript(stdin ?? "");
+ 
+     if (verb === "ls") {
+       const sessions = [...this.sessions.values()].map((s) => ({ session_id: s.id, label: s.label }));
+@@ -334,11 +378,7 @@ export class FakeRex implements RexExec {
+       const target = flag(args, "-s");
+       const session = this.sessionOf(target);
+       if (!session) return notFound("session", target ?? "");
+-      // Every listing also carries a command-line client, as a live server's does while another `rex`
+-      // call (the adapter's own `window ls`, a `rex events -s`) is attached to the session.
+-      const apps = Array.from({ length: session.attached }, (_, i) => ({ client_id: `client:app-${String(i)}`, info: { kind: "app" } }));
+-      const clients = [...apps, { client_id: "client:cli-0", info: { kind: "cli", name: "rex" } }];
+-      return ok(JSON.stringify({ clients }));
++      return ok(JSON.stringify(this.clientsAnswer(session)));
+     }
+ 
+     if (verb === "block" && sub === "call") {
+@@ -346,31 +386,9 @@ export class FakeRex implements RexExec {
+       const block = this.blocks.get(id);
+       if (!block) return notFound("block", id);
+       const method = positionals(args.slice(2), ["-b", "-s", "-w"])[0];
+-      if (method === "process") {
+-        return ok(
+-          JSON.stringify(
+-            block.exited
+-              ? { last_exit: { exit_code: 0 }, home: "/home/rex" }
+-              : {
+-                  last_exit: null,
+-                  child: { pid: 4242, name: "zsh", argv0: "-zsh", cwd: block.cwd },
+-                  foreground: { pid: 4243, name: block.foreground, cwd: block.cwd },
+-                  home: "/home/rex",
+-                },
+-          ),
+-        );
+-      }
+-      if (method === "program_status") {
+-        const records = block.records.map((r) => ({
+-          state: r.state,
+-          app: r.app,
+-          effective_app: r.app,
+-          updated_at: "2026-11-19T00:00:00Z",
+-          owner: r.owner === "shell" ? { pid: 4242, name: "zsh" } : { pid: 4243, name: block.foreground },
+-        }));
+-        return ok(JSON.stringify({ records }));
+-      }
+-      if (method === "title") return ok(JSON.stringify({ title: block.title, owner: { pid: 4243, name: block.foreground } }));
++      if (method === "process") return ok(JSON.stringify(this.processAnswer(block)));
++      if (method === "program_status") return ok(JSON.stringify(this.programStatusAnswer(block)));
++      if (method === "title") return ok(JSON.stringify(this.titleAnswer(block)));
+       if (method === "size") return ok(JSON.stringify({ columns: 80, rows: block.rows, owner: null, desired: [] }));
+       if (method === "format") return this.format(block, positionals(args.slice(2), ["-b", "-s", "-w"])[1]);
+       if (method === "blob_read") return this.blobRead(positionals(args.slice(2), ["-b", "-s", "-w"])[1]);
+@@ -431,6 +449,18 @@ export class FakeRex implements RexExec {
+       return ok();
+     }
+ 
++    if (verb === "block" && sub === "rename") {
++      const scope = flag(args, "-s");
++      const [blockId = "", label] = positionals(args.slice(2), ["-s", "-w"]);
++      const home = this.blockHome(blockId);
++      const block = this.blocks.get(blockId);
++      if (!home || !block || label === undefined) return notFound("block", blockId);
++      if (scope !== undefined && this.sessionOf(scope)?.id !== home.session.id) return notFound("block", blockId);
++      block.label = label || `Block ${block.id.slice(-8)}`;
++      this.emitSession(home.session.id, "session_view_changed", {});
++      return ok();
++    }
++
+     if (verb === "focus") {
+       const id = positionals(args.slice(1), ["-s", "-w"])[0] ?? "";
+       const home = this.blockHome(id);
+@@ -498,6 +528,61 @@ export class FakeRex implements RexExec {
+     return { code: 2, stdout: "", stderr: `Error: unknown command "${String(verb)}" for "rex"\n` };
+   }
+ 
++  private processAnswer(block: FakeBlock): JsonObject {
++    return block.exited
++      ? { last_exit: { exit_code: 0 }, home: "/home/rex" }
++      : {
++          last_exit: null,
++          child: { pid: 4242, name: "zsh", argv0: "-zsh", cwd: block.cwd },
++          foreground: { pid: block.pid, name: block.foreground, argv0: block.argv0 || block.foreground, cwd: block.cwd },
++          home: "/home/rex",
++        };
++  }
++
++  private programStatusAnswer(block: FakeBlock): JsonObject {
++    return {
++      records: block.records.map((r) => ({
++        state: r.state,
++        app: r.app,
++        effective_app: r.app,
++        updated_at: "2026-11-19T00:00:00Z",
++        owner: r.owner === "shell" ? { pid: 4242, name: "zsh" } : { pid: r.ownerPid ?? block.pid, name: block.foreground },
++      })),
++    };
++  }
++
++  private titleAnswer(block: FakeBlock): JsonObject {
++    return { title: block.title, owner: { pid: block.pid, name: block.foreground } };
++  }
++
++  private clientsAnswer(session: FakeSession): JsonObject {
++    const apps = Array.from({ length: session.attached }, (_, i) => ({ client_id: `client:app-${String(i)}`, info: { kind: "app" } }));
++    return { clients: [...apps, { client_id: "client:cli-0", info: { kind: "cli", name: "rex" } }] };
++  }
++
++  private runScript(script: string): RexRunResult {
++    if (this.scriptFailure === "refused") return { code: 1, stdout: "", stderr: "Error: <stdin>:2: attempt to call a nil value (field 'call')\n" };
++    if (this.scriptFailure === "garbled") return ok("the result: a table\n");
++    const sessions = [...this.sessions.values()];
++    if (script === REX_SNAPSHOT_SCRIPT) return ok(`${luaJson({ sessions: sessions.map((session) => this.scriptedSession(session)) })}\n`);
++    if (script === REX_CENSUS_SCRIPT) {
++      return ok(`${luaJson({ sessions: sessions.map((session) => ({ session_id: session.id, label: session.label, view: this.view(session) })) })}\n`);
++    }
++    return { code: 1, stdout: "", stderr: "Error: <stdin>:1: this fake runs only the adapter's own scripts\n" };
++  }
++
++  private scriptedSession(session: FakeSession): JsonObject {
++    const blocks = session.windowIds
++      .flatMap((windowId) => this.windows.get(windowId)?.blockIds ?? [])
++      .flatMap((blockId) => {
++        const block = this.blocks.get(blockId);
++        return block
++          ? [{ block_id: block.id, process: this.processAnswer(block), program_status: this.programStatusAnswer(block), title: this.titleAnswer(block) }]
++          : [];
++      });
++    return { session_id: session.id, label: session.label, view: this.view(session), clients: this.clientsAnswer(session), blocks };
++  }
++
+   /** `rex window ls --json` for one session, in the server's shape. */
+   private view(session: FakeSession): JsonObject {
+     return {
+@@ -624,7 +709,7 @@ export class FakeRex implements RexExec {
+     const block = this.blocks.get(paneId);
+     if (home && block) {
+       const record = block.records[0];
+-      this.emitBlock(home.session.id, paneId, "program_status_changed", record ? { state: record.state, app: record.app } : { state: "idle" });
++      this.emitBlock(home.session.id, paneId, "program_status_changed", { id: "", record: record ? { state: record.state, app: record.app } : { state: "idle" }, reason: "report" });
+     }
+   }
+ 
+@@ -637,8 +722,17 @@ export class FakeRex implements RexExec {
+   }
+ }
+ 
+-export function rexWorld(fake: FakeRex): MuxConformanceWorld {
+-  const adapter = new RexMux(fake);
++export function fakeClaudeSessions(sessions: ReadonlyMap<number, string> = new Map([[FAKE_CLAUDE_PID, FAKE_CLAUDE_SESSION]])): RexClaudeSessions {
++  return {
++    sessionFor(pid: number): Promise<AgentSessionRef | null> {
++      const value = sessions.get(pid);
++      return Promise.resolve(value === undefined ? null : { kind: "id", value });
++    },
++  };
++}
++
++export function rexWorld(fake: FakeRex, claudeSessions?: RexClaudeSessions): MuxConformanceWorld {
++  const adapter = new RexMux(fake, { claudeSessions });
+   return {
+     adapter,
+     writes: () => fake.writes(),
+@@ -665,6 +759,6 @@ export function rexWorld(fake: FakeRex): MuxConformanceWorld {
+ export const rexConformanceFixture: MuxConformanceFixture = {
+   mux: "rex",
+   create(): Promise<MuxConformanceWorld> {
+-    return Promise.resolve(rexWorld(new FakeRex()));
++    return Promise.resolve(rexWorld(new FakeRex(), fakeClaudeSessions()));
+   },
+ };
+diff --git a/bridge/mux/rex/protocol.test.ts b/bridge/mux/rex/protocol.test.ts
+index da49cc35e..78c06240a 100644
+--- a/bridge/mux/rex/protocol.test.ts
++++ b/bridge/mux/rex/protocol.test.ts
+@@ -1,7 +1,10 @@
+ import { describe, expect, test } from "bun:test";
+ 
++import type { JsonObject } from "../../json.ts";
++
+ import {
+   untestedRevisionNote,
++  isDefaultBlockLabel,
+   isDefaultWindowLabel,
+   keepSgrOnly,
+   parseClientCount,
+@@ -10,12 +13,17 @@ import {
+   parseProcess,
+   parseApiRevision,
+   parseProgramStatus,
++  parseScriptedCensus,
++  parseScriptedSnapshot,
+   parseSessions,
+   parseView,
+   primaryListener,
++  REX_TERMINAL_CREATOR,
+   saysNotFound,
+   saysUnreachable,
+   stripEscapes,
++  type RexEvent,
++  type RexPaneReport,
+ } from "./protocol.ts";
+ 
+ // Every sample below is what rex 0.0.1795019727 printed on 2026-11-19 (MUX_CONTRACT.md, source RX),
+@@ -103,15 +111,29 @@ describe("listings", () => {
+     expect(parseClientCount(JSON.stringify({ clients: [cli, { client_id: "client:4", info: { kind: "app" } }] }))).toBe(1);
+   });
+ 
+-  test("a running block and an exited --keep-open one", () => {
++  test("a running block names its foreground's name, pid and argv0; an exited --keep-open one names none", () => {
+     const running = {
+       last_exit: null,
+       child: { pid: 1, name: "zsh", cwd: "/tmp" },
+-      foreground: { pid: 2, name: "claude", cwd: "/home/diego/project" },
++      foreground: { pid: 2, name: "claude", argv0: "claude", cwd: "/home/diego/project" },
+       home: "/home/diego",
+     };
+-    expect(parseProcess(JSON.stringify(running))).toEqual({ foreground: "claude", cwd: "/home/diego/project", alive: true, loginShellPid: null });
+-    expect(parseProcess(JSON.stringify({ last_exit: { exit_code: 0 }, home: "/home/diego" }))).toEqual({ foreground: null, cwd: "", alive: false, loginShellPid: null });
++    expect(parseProcess(JSON.stringify(running))).toEqual({
++      foreground: "claude",
++      foregroundPid: 2,
++      foregroundArgv0: "claude",
++      cwd: "/home/diego/project",
++      alive: true,
++      loginShellPid: null,
++    });
++    expect(parseProcess(JSON.stringify({ last_exit: { exit_code: 0 }, home: "/home/diego" }))).toEqual({
++      foreground: null,
++      foregroundPid: null,
++      foregroundArgv0: "",
++      cwd: "",
++      alive: false,
++      loginShellPid: null,
++    });
+   });
+ 
+   test("program status: Claude Code at its trust dialog, and a block with none", () => {
+@@ -150,6 +172,17 @@ describe("window labels", () => {
+   });
+ });
+ 
++describe("block labels", () => {
++  test("rex's own defaults read as unnamed; a given name does not", () => {
++    const blockId = "block:01a1f14e-18de-7216-be9c-aeac30aea103";
++    expect(isDefaultBlockLabel(blockId, "")).toBe(true);
++    expect(isDefaultBlockLabel(blockId, "shell")).toBe(true);
++    expect(isDefaultBlockLabel(blockId, "Block 30aea103")).toBe(true);
++    expect(isDefaultBlockLabel(blockId, "Block 12345678")).toBe(false);
++    expect(isDefaultBlockLabel(blockId, "deploy")).toBe(false);
++  });
++});
++
+ describe("the event stream", () => {
+   /** One wrapped event body: its `type`, and the payload shape that type decides. */
+   interface SessionEventBody {
+@@ -175,14 +208,53 @@ describe("the event stream", () => {
+     }
+   });
+ 
+-  test("a block's status and title are a pane change", () => {
+-    const status = wrap({
+-      type: "block_event",
+-      payload: { block_id: BLOCK, creator_name: "com.superlogical.terminal", name: "program_status_changed", payload: { state: "working" } },
+-    });
+-    expect(parseEvent(status)).toEqual({ kind: "pane", blockId: BLOCK });
+-    const removed = wrap({ type: "block_event", payload: { block_id: BLOCK, name: "program_status_removed", payload: { ids: [""], reason: "clear" } } });
+-    expect(parseEvent(removed)).toEqual({ kind: "pane", blockId: BLOCK });
++  const blockLine = (name: string, payload: JsonObject): string =>
++    wrap({ type: "block_event", payload: { block_id: BLOCK, creator_name: "com.superlogical.terminal", name, payload } });
++  const reportsOf = (event: RexEvent | null): readonly RexPaneReport[] | null => (event?.kind === "pane" ? event.reports : null);
++  const statusReport = (state: string, updatedAt: string, msg: string): JsonObject => ({
++    id: "",
++    reason: "report",
++    record: { state, app: "claude-code", effective_app: "claude-code", msg, updated_at: updatedAt, owner: { pid: 6998, name: "claude" } },
++  });
++
++  test("a status report is a pane change, and two reports that differ only in time and message report the same", () => {
++    const first = parseEvent(blockLine("program_status_changed", statusReport("working", "2026-10-31T14:57:54+09:00", "one")));
++    const second = parseEvent(blockLine("program_status_changed", statusReport("working", "2026-10-31T14:57:59+09:00", "two")));
++    const blocked = parseEvent(blockLine("program_status_changed", statusReport("blocked", "2026-10-31T14:58:34+09:00", "two")));
++    expect(first).toMatchObject({ kind: "pane", blockId: BLOCK });
++    expect(reportsOf(first)).toHaveLength(1);
++    expect(reportsOf(second)).toEqual(reportsOf(first));
++    expect(reportsOf(blocked)).not.toEqual(reportsOf(first));
++  });
++
++  test("a status removal reports the removed record in the same slot a report fills", () => {
++    const removed = reportsOf(parseEvent(blockLine("program_status_removed", { ids: [""], reason: "clear" })));
++    const reported = reportsOf(parseEvent(blockLine("program_status_changed", statusReport("idle", "2026-10-31T14:59:00+09:00", ""))));
++    expect(removed).toHaveLength(1);
++    expect(removed?.[0]?.slot).toBe(reported?.[0]?.slot);
++    expect(removed).not.toEqual(reported);
++  });
++
++  test("a process change reports the foreground's pid, name and folder, not its generation", () => {
++    const process = (generation: number, pid: number, name: string) =>
++      reportsOf(parseEvent(blockLine("process_changed", { generation, foreground: { pid, name, cwd: "/home/dev/app" } })));
++    expect(process(2, 779, "zsh")).toEqual(process(1, 779, "zsh"));
++    expect(process(3, 6998, "claude")).not.toEqual(process(2, 779, "zsh"));
++    expect(reportsOf(parseEvent(blockLine("process_changed", { generation: 4, foreground: null })))).toHaveLength(1);
++  });
++
++  test("a title change reports its text", () => {
++    const title = (text: string) => reportsOf(parseEvent(blockLine("title_changed", { title: text, owner: { pid: 779, name: "fish" } })));
++    expect(title("✳ Probe")).toHaveLength(1);
++    expect(title("⠂ Probe")).not.toEqual(title("✳ Probe"));
++  });
++
++  test("a pane event whose payload names no record, foreground or title is a pane change with nothing to compare", () => {
++    const nothing: RexEvent = { kind: "pane", blockId: BLOCK, reports: [] };
++    expect(parseEvent(blockLine("program_status_changed", { state: "working" }))).toEqual(nothing);
++    expect(parseEvent(blockLine("process_changed", { generation: 1 }))).toEqual(nothing);
++    expect(parseEvent(blockLine("pwd_changed", { pwd: "file://host/home/dev/app", owner: { pid: 779, name: "fish" } }))).toEqual(nothing);
++    expect(parseEvent(wrap({ type: "block_event", payload: { block_id: BLOCK, name: "child_exited" } }))).toEqual(nothing);
+   });
+ 
+   test("CLI connections, a bell and noise are ignored", () => {
+@@ -274,3 +346,56 @@ describe("the API revision", () => {
+     expect(untestedRevisionNote(11)).toBe("Rex API revision 11 was not tested with Collie (tested: 18, 19)");
+   });
+ });
++
++describe("the rex do scripts' answers", () => {
++  const EMPTY = "session:01a1f140-f804-7d10-b29f-000000000999";
++  const view = {
++    session_id: SESSION,
++    label: "probe",
++    active_window_id: WINDOW,
++    windows: [{ window_id: WINDOW, label: "main", focused_block_id: BLOCK, layers: [{ kind: "tiled", blocks: [{ block_id: BLOCK, label: "shell", creator_name: REX_TERMINAL_CREATOR }] }] }],
++  };
++  const fish = { child: { pid: 758, name: "login" }, foreground: { pid: 779, name: "fish", cwd: "/Users/you" }, home: "/Users/you" };
++
++  test("every empty list Lua printed as {} reads as an empty list", () => {
++    const stdout = JSON.stringify({
++      sessions: [
++        { session_id: SESSION, label: "probe", view, clients: { clients: {} }, blocks: [{ block_id: BLOCK, process: fish, program_status: { records: {} }, title: { title: "~" } }] },
++        { session_id: EMPTY, label: "empty", view: { session_id: EMPTY, label: "empty", windows: {} }, clients: { clients: {} }, blocks: {} },
++      ],
++    });
++    const [probe, empty] = parseScriptedSnapshot(stdout);
++    expect(probe?.attached).toBe(false);
++    expect(probe?.facts.get(BLOCK)).toEqual({
++      process: { foreground: "fish", foregroundPid: 779, foregroundArgv0: "", cwd: "/Users/you", alive: true, loginShellPid: null },
++      records: [],
++      title: "~",
++    });
++    expect(empty?.view?.windows).toEqual([]);
++    expect(empty?.facts.size).toBe(0);
++  });
++
++  test("a session destroyed while the script ran is left out, and one Rex refused keeps the reason", () => {
++    const stdout = JSON.stringify({
++      sessions: [
++        { session_id: SESSION, label: "gone", view_error: `session_not_found: ${SESSION}`, blocks: {} },
++        { session_id: EMPTY, label: "busy", view_error: "the session is shutting down (status=409 code=conflict)", blocks: {} },
++      ],
++    });
++    expect(parseScriptedSnapshot(stdout)).toEqual([
++      { session: { sessionId: EMPTY, label: "busy" }, view: null, refusal: "the session is shutting down (status=409 code=conflict)", attached: false, facts: new Map() },
++    ]);
++  });
++
++  test("an answer with no sessions list, or in which no process was read, is no answer", () => {
++    expect(() => parseScriptedSnapshot("{}")).toThrow();
++    expect(() => parseScriptedSnapshot("the result: a table")).toThrow();
++    const refused = JSON.stringify({ sessions: [{ session_id: SESSION, label: "probe", view, blocks: [{ block_id: BLOCK, process_error: "args: expected an object (status=400 code=bad_request)" }] }] });
++    expect(() => parseScriptedSnapshot(refused)).toThrow("bad_request");
++  });
++
++  test("the census keeps a session whose view Rex did not show, with no view", () => {
++    const stdout = JSON.stringify({ sessions: [{ session_id: SESSION, label: "probe", view }, { session_id: EMPTY, label: "empty" }] });
++    expect(parseScriptedCensus(stdout).map((entry) => entry.view?.windows.length ?? null)).toEqual([1, null]);
++  });
++});
+diff --git a/bridge/mux/rex/protocol.ts b/bridge/mux/rex/protocol.ts
+index a091b74e0..bf6de9e3a 100644
+--- a/bridge/mux/rex/protocol.ts
++++ b/bridge/mux/rex/protocol.ts
+@@ -43,6 +43,8 @@ export interface RexView {
+ export interface RexProcess {
+   /** The foreground process's name (`zsh`, `claude`), when a child is running. */
+   readonly foreground: string | null;
++  readonly foregroundPid: number | null;
++  readonly foregroundArgv0: string;
+   /** The foreground process's working directory, else the child's. Empty when neither is known. */
+   readonly cwd: string;
+   /** False once the block's program has exited and only its screen is left (`--keep-open`). */
+@@ -118,15 +120,14 @@ function parseObject(stdout: string, what: string): JsonObject {
+ export function parseSessions(stdout: string): RexSession[] {
+   const parsed = parseObject(stdout, "rex ls --json");
+   if (!Array.isArray(parsed.sessions)) throw new Error("unexpected response from rex ls --json: missing sessions array");
+-  const sessions: RexSession[] = [];
+-  for (const entry of parsed.sessions) {
+-    const raw = asObject(entry);
+-    if (raw === null) continue;
+-    const sessionId = str(raw.session_id);
+-    if (sessionId === "") continue;
+-    sessions.push({ sessionId, label: str(raw.label) || sessionId });
+-  }
+-  return sessions;
++  return parsed.sessions.flatMap((entry) => sessionOf(entry) ?? []);
++}
++
++function sessionOf(entry: JsonValue | undefined): RexSession | null {
++  const raw = asObject(entry);
++  const sessionId = raw === null ? "" : str(raw.session_id);
++  if (raw === null || sessionId === "") return null;
++  return { sessionId, label: str(raw.label) || sessionId };
+ }
+ 
+ /**
+@@ -196,6 +197,8 @@ export function parseProcess(stdout: string): RexProcess {
+   const exited = asObject(parsed.last_exit) !== null;
+   return {
+     foreground: foreground ? str(foreground.name) || null : null,
++    foregroundPid: pid(foreground?.pid),
++    foregroundArgv0: str(foreground?.argv0),
+     cwd: str(foreground?.cwd) || str(child?.cwd),
+     alive: !exited && child !== null,
+     loginShellPid: !exited && child !== null && str(child.argv0).startsWith("-") ? pid(child.pid) : null,
+@@ -213,20 +216,18 @@ export const STATUS_FIELD_CAP = 64;
+ /** `rex block call -b <id> program_status`: `{ records: [{ state, app, effective_app, id, … }] }`. */
+ export function parseProgramStatus(stdout: string): RexStatusRecord[] {
+   const parsed = parseObject(stdout, "rex block call program_status");
+-  const records: RexStatusRecord[] = [];
+-  for (const entry of list(parsed.records)) {
+-    const raw = asObject(entry);
+-    if (raw === null) continue;
+-    const state = str(raw.state);
+-    const app = str(raw.effective_app) || str(raw.app);
+-    const id = str(raw.id);
+-    if (state === "") continue;
+-    // The record is what the program in the block says about itself, so its fields are bounded
+-    // before use: a record with a field past the cap is not a report this adapter reads.
+-    if (state.length > STATUS_STATE_CAP || app.length > STATUS_FIELD_CAP || id.length > STATUS_FIELD_CAP) continue;
+-    records.push({ state, app, id, ownerPid: pid(asObject(raw.owner)?.pid) });
+-  }
+-  return records;
++  return list(parsed.records).flatMap((entry) => recordOf(entry) ?? []);
++}
++
++function recordOf(entry: JsonValue | undefined): RexStatusRecord | null {
++  const raw = asObject(entry);
++  if (raw === null) return null;
++  const state = str(raw.state);
++  const app = str(raw.effective_app) || str(raw.app);
++  const id = str(raw.id);
++  if (state === "") return null;
++  if (state.length > STATUS_STATE_CAP || app.length > STATUS_FIELD_CAP || id.length > STATUS_FIELD_CAP) return null;
++  return { state, app, id, ownerPid: pid(asObject(raw.owner)?.pid) };
+ }
+ 
+ /** `rex block call -b <id> title`: `{ title, owner }`. */
+@@ -345,10 +346,192 @@ export function parseCreated(stdout: string): RexCreated {
+   };
+ }
+ 
++export const REX_SCRIPT_ARGS: readonly string[] = ["do", "--json", "-"];
++
++const SCRIPT_PRELUDE = `local TERMINAL = "${REX_TERMINAL_CREATOR}"
++local function call(method, args)
++  local result, err = rex.call(method, args)
++  if result == nil then return nil, tostring(err) end
++  return result
++end
++local attached, attach_error = call("session.attach_all", { event_scope = "session" })
++if attached == nil then error(attach_error, 0) end
++local sessions = {}
++`;
++
++export const REX_SNAPSHOT_SCRIPT = `${SCRIPT_PRELUDE}for _, s in ipairs(attached.sessions or {}) do
++  local view, view_error = call("session.view", { session_id = s.session_id })
++  local reading = { session_id = s.session_id, label = s.label, view = view, view_error = view_error, blocks = {} }
++  if view ~= nil then
++    reading.clients = call("client.list", { session_id = s.session_id })
++    for _, w in ipairs(view.windows or {}) do
++      for _, l in ipairs(w.layers or {}) do
++        for _, b in ipairs(l.blocks or {}) do
++          if b.creator_name == TERMINAL then
++            local facts = { block_id = b.block_id }
++            for _, method in ipairs({ "process", "program_status", "title" }) do
++              local answer, method_error = call("block.method", { session_id = s.session_id, block_id = b.block_id, method = method, args = {} })
++              facts[method] = answer
++              facts[method .. "_error"] = method_error
++            end
++            table.insert(reading.blocks, facts)
++          end
++        end
++      end
++    end
++  end
++  table.insert(sessions, reading)
++end
++return { sessions = sessions }
++`;
++
++export const REX_CENSUS_SCRIPT = `${SCRIPT_PRELUDE}for _, s in ipairs(attached.sessions or {}) do
++  table.insert(sessions, { session_id = s.session_id, label = s.label, view = call("session.view", { session_id = s.session_id }) })
++end
++return { sessions = sessions }
++`;
++
++export interface RexBlockFacts {
++  readonly process: RexProcess;
++  readonly records: readonly RexStatusRecord[];
++  readonly title: string;
++}
++
++export interface RexCensusEntry {
++  readonly session: RexSession;
++  readonly view: RexView | null;
++}
++
++export interface RexScriptedSession {
++  readonly session: RexSession;
++  readonly view: RexView | null;
++  readonly refusal: string;
++  readonly attached: boolean;
++  readonly facts: ReadonlyMap<string, RexBlockFacts>;
++}
++
++const LUA_LIST_FIELDS = new Set(["sessions", "windows", "layers", "blocks", "records", "clients"]);
++
++function restoreLuaLists(value: JsonValue | undefined, field: string): JsonValue | undefined {
++  if (Array.isArray(value)) return value.map((item) => restoreLuaLists(item, "") ?? null);
++  const object = asObject(value);
++  const isList = LUA_LIST_FIELDS.has(field);
++  if (object === null) return isList && value === null ? [] : value;
++  const entries = Object.entries(object);
++  if (isList && entries.length === 0) return [];
++  return Object.fromEntries(entries.map(([key, inner]) => [key, restoreLuaLists(inner, key) ?? null]));
++}
++
++function scriptedSessions(stdout: string, what: string): JsonObject[] {
++  const sessions = asObject(restoreLuaLists(parseObject(stdout, what), ""))?.sessions;
++  if (!Array.isArray(sessions)) throw new Error(`unexpected response from ${what}: missing sessions array`);
++  return sessions.flatMap((entry: JsonValue): JsonObject[] => {
++    const object = asObject(entry);
++    return object === null ? [] : [object];
++  });
++}
++
++function printed(value: JsonValue | undefined): string | null {
++  return asObject(value) === null ? null : JSON.stringify(value);
++}
++
++function saysGone(message: string): boolean {
++  return saysNotFound(0, message) || /\bcode=not_found\b/u.test(message);
++}
++
++function clientCountOrZero(answer: string | null): number {
++  if (answer === null) return 0;
++  try {
++    return parseClientCount(answer);
++  } catch {
++    return 0;
++  }
++}
++
++export function parseScriptedSnapshot(stdout: string): RexScriptedSession[] {
++  const readings: RexScriptedSession[] = [];
++  let terminals = 0;
++  let processesRead = 0;
++  let processRefusal = "";
++  for (const raw of scriptedSessions(stdout, "the rex snapshot script")) {
++    const session = sessionOf(raw);
++    const view = printed(raw.view);
++    const refusal = str(raw.view_error);
++    if (session === null || (view === null && saysGone(refusal))) continue;
++    const facts = new Map<string, RexBlockFacts>();
++    for (const entry of list(raw.blocks)) {
++      const block = asObject(entry);
++      if (block === null) continue;
++      terminals += 1;
++      const processAnswer = printed(block.process);
++      if (processAnswer === null) {
++        processRefusal ||= str(block.process_error);
++        continue;
++      }
++      processesRead += 1;
++      const blockId = str(block.block_id);
++      if (blockId === "") continue;
++      const status = printed(block.program_status);
++      const title = printed(block.title);
++      try {
++        facts.set(blockId, {
++          process: parseProcess(processAnswer),
++          records: status === null ? [] : parseProgramStatus(status),
++          title: title === null ? "" : parseTitle(title),
++        });
++      } catch {
++        continue;
++      }
++    }
++    readings.push({
++      session,
++      view: view === null ? null : parseView(view),
++      refusal: view === null ? refusal || "Rex did not show the session" : "",
++      attached: clientCountOrZero(printed(raw.clients)) > 0,
++      facts,
++    });
++  }
++  if (terminals > 0 && processesRead === 0) throw new Error(`the script read no terminal's process (${processRefusal || "no reason given"})`);
++  return readings;
++}
++
++export function parseScriptedCensus(stdout: string): RexCensusEntry[] {
++  return scriptedSessions(stdout, "the rex census script").flatMap((raw) => {
++    const session = sessionOf(raw);
++    const view = printed(raw.view);
++    return session === null ? [] : [{ session, view: view === null ? null : parseView(view) }];
++  });
++}
++
++export interface RexPaneReport {
++  readonly slot: string;
++  readonly value: string;
++}
++
++function paneReports(name: string, payload: JsonObject | null): RexPaneReport[] {
++  if (payload === null) return [];
++  if (name === "program_status_changed") {
++    const record = recordOf(payload.record);
++    const id = str(payload.id);
++    if (record === null || id.length > STATUS_FIELD_CAP) return [];
++    return [{ slot: `status:${id}`, value: JSON.stringify([record.state, record.app, record.ownerPid]) }];
++  }
++  if (name === "program_status_removed") {
++    return list(payload.ids).flatMap((id) => (typeof id === "string" && id.length <= STATUS_FIELD_CAP ? [{ slot: `status:${id}`, value: "removed" }] : []));
++  }
++  if (name === "process_changed") {
++    if (payload.foreground === undefined) return [];
++    const foreground = asObject(payload.foreground);
++    return [{ slot: "process", value: foreground === null ? "none" : JSON.stringify([pid(foreground.pid), str(foreground.name), str(foreground.cwd)]) }];
++  }
++  if (name === "title_changed" && typeof payload.title === "string") return [{ slot: "title", value: payload.title }];
++  return [];
++}
++
+ /** The events of `rex events --all --json` the watch acts on. */
+ export type RexEvent =
+   | { readonly kind: "topology" }
+-  | { readonly kind: "pane"; readonly blockId: string }
++  | { readonly kind: "pane"; readonly blockId: string; readonly reports: readonly RexPaneReport[] }
+   | { readonly kind: "ignored" };
+ 
+ /** Session-scoped event types that change the herd's shape or names. */
+@@ -397,7 +580,8 @@ export function parseEvent(line: string): RexEvent | null {
+   const block = innerType === "block_event" ? asObject(inner.payload) : null;
+   if (block !== null) {
+     const blockId = str(block.block_id);
+-    if (blockId !== "" && PANE_BLOCK_EVENTS.has(str(block.name))) return { kind: "pane", blockId };
++    const name = str(block.name);
++    if (blockId !== "" && PANE_BLOCK_EVENTS.has(name)) return { kind: "pane", blockId, reports: paneReports(name, asObject(block.payload)) };
+   }
+   return { kind: "ignored" };
+ }
+@@ -412,6 +596,10 @@ export function isDefaultWindowLabel(windowId: string, label: string): boolean {
+   return label === "" || label === `Window ${windowId.slice(-8)}`;
+ }
+ 
++export function isDefaultBlockLabel(blockId: string, label: string): boolean {
++  return label === "" || label === "shell" || label === `Block ${blockId.slice(-8)}`;
++}
++
+ // ── screen text ─────────────────────────────────────────────────────────────────────────────────
+ 
+ // ESC and BEL are spliced in from their code points rather than written as escapes in a literal:
+@@ -505,6 +693,10 @@ export function saysNotFound(code: number, stderr: string): boolean {
+   return /\b(block|window|session) target "[^"]*" not found\b/iu.test(stderr) || /\bsession_not_found\b/u.test(stderr);
+ }
+ 
++export function firstLine(stderr: string): string {
++  return (stderr.trim().split("\n")[0] ?? "").replace(/^Error:\s*/u, "").trim();
++}
++
+ export function saysNoServer(code: number, stderr: string): boolean {
+   if (code === REX_NO_SERVER_CODE) return true;
+   const s = stderr.toLowerCase();
+diff --git a/bridge/mux/rex/script.ts b/bridge/mux/rex/script.ts
+new file mode 100644
+index 000000000..d5687e093
+--- /dev/null
++++ b/bridge/mux/rex/script.ts
+@@ -0,0 +1,54 @@
++import { NO_BINARY_CODE, type RexExec, type RexRunResult } from "./exec.ts";
++import {
++  firstLine,
++  parseScriptedCensus,
++  parseScriptedSnapshot,
++  REX_CENSUS_SCRIPT,
++  REX_SCRIPT_ARGS,
++  REX_SNAPSHOT_SCRIPT,
++  saysNoServer,
++  type RexCensusEntry,
++  type RexScriptedSession,
++} from "./protocol.ts";
++
++export type RexScriptOutcome<T> =
++  | { readonly kind: "answer"; readonly value: T }
++  | { readonly kind: "unreachable"; readonly result: RexRunResult }
++  | { readonly kind: "fallback" };
++
++export class RexScripts {
++  private readonly failing = new Set<string>();
++
++  constructor(
++    private readonly exec: RexExec,
++    private readonly log: (line: string) => void,
++  ) {}
++
++  snapshot(): Promise<RexScriptOutcome<RexScriptedSession[]>> {
++    return this.run("snapshot", REX_SNAPSHOT_SCRIPT, parseScriptedSnapshot);
++  }
++
++  census(): Promise<RexScriptOutcome<RexCensusEntry[]>> {
++    return this.run("census", REX_CENSUS_SCRIPT, parseScriptedCensus);
++  }
++
++  private async run<T>(name: string, script: string, parse: (stdout: string) => T): Promise<RexScriptOutcome<T>> {
++    const result = await this.exec.run(REX_SCRIPT_ARGS, script);
++    if (result.code === NO_BINARY_CODE || saysNoServer(result.code, result.stderr)) return { kind: "unreachable", result };
++    if (result.code !== 0) return this.fallBack(name, firstLine(result.stderr) || `rex exited ${String(result.code)}`);
++    let value: T;
++    try {
++      value = parse(result.stdout);
++    } catch (err) {
++      return this.fallBack(name, err instanceof Error ? err.message : String(err));
++    }
++    this.failing.delete(name);
++    return { kind: "answer", value };
++  }
++
++  private fallBack<T>(name: string, reason: string): RexScriptOutcome<T> {
++    if (!this.failing.has(name)) this.log(`[mux] the Rex ${name} script failed (${reason}), so Rex is read one call at a time until it answers again`);
++    this.failing.add(name);
++    return { kind: "fallback" };
++  }
++}
+diff --git a/bridge/mux/rex/watch.test.ts b/bridge/mux/rex/watch.test.ts
+index 959fb3f4a..4a0def81d 100644
+--- a/bridge/mux/rex/watch.test.ts
++++ b/bridge/mux/rex/watch.test.ts
+@@ -1,10 +1,13 @@
+ import { describe, expect, test } from "bun:test";
+ 
+ import { EventPoker } from "../../event-poker.ts";
+-import type { MuxWatchOptions } from "../types.ts";
++import type { JsonObject } from "../../json.ts";
++import type { MuxAttention, MuxWatchOptions } from "../types.ts";
+ import { RexMux } from "./adapter.ts";
+-import type { RexExec, RexRunResult, RexStreamClient, RexStreamHandlers } from "./exec.ts";
+-import { RexWatch, type WatchClock, type WatchTimer } from "./watch.ts";
++import { TIMED_OUT_CODE, type RexExec, type RexRunResult, type RexStreamClient, type RexStreamHandlers } from "./exec.ts";
++import { FakeRex } from "./fixture.ts";
++import { RexScripts } from "./script.ts";
++import { RESYNC_MS, RexWatch, type WatchClock, type WatchTimer } from "./watch.ts";
+ 
+ /** A rex that answers every census with no sessions and hands out event streams the test ends. */
+ class StreamRex implements RexExec {
+@@ -12,6 +15,7 @@ class StreamRex implements RexExec {
+   kills = 0;
+   run(args: readonly string[]): Promise<RexRunResult> {
+     if (args[0] === "ls") return Promise.resolve({ code: 0, stdout: JSON.stringify({ sessions: [] }), stderr: "" });
++    if (args[0] === "do") return Promise.resolve({ code: 0, stdout: JSON.stringify({ sessions: {} }), stderr: "" });
+     return Promise.resolve({ code: 0, stdout: "{}", stderr: "" });
+   }
+   events(handlers: RexStreamHandlers): RexStreamClient {
+@@ -20,6 +24,13 @@ class StreamRex implements RexExec {
+   }
+ }
+ 
++class FailingRex extends StreamRex {
++  answer: RexRunResult | null = null;
++  override run(args: readonly string[]): Promise<RexRunResult> {
++    return this.answer === null ? super.run(args) : Promise.resolve(this.answer);
++  }
++}
++
+ /** A clock whose interval never fires on its own, and that says whether it is still armed. */
+ class HeldClock implements WatchClock {
+   armed = 0;
+@@ -103,3 +114,241 @@ describe("the rex watch", () => {
+     poker.stop();
+   });
+ });
++
++class RecordingRex implements RexExec {
++  readonly calls: string[][] = [];
++  constructor(private readonly inner: FakeRex) {}
++  run(args: readonly string[], stdin?: string): Promise<RexRunResult> {
++    this.calls.push([...args]);
++    return this.inner.run(args, stdin);
++  }
++  events(handlers: RexStreamHandlers): RexStreamClient {
++    return this.inner.events(handlers);
++  }
++}
++
++class ManualClock implements WatchClock {
++  tick: () => void = () => undefined;
++  setInterval(fn: () => void): WatchTimer {
++    this.tick = fn;
++    return setTimeout(() => undefined, 0);
++  }
++  clearInterval(handle: WatchTimer): void {
++    clearTimeout(handle);
++  }
++}
++
++describe("the census is one rex do script", () => {
++  async function watched() {
++    const fake = new FakeRex();
++    fake.addTerminals(21);
++    const rex = new RecordingRex(fake);
++    const clock = new ManualClock();
++    const lines: string[] = [];
++    const { seen, options } = watchOptions();
++    const watch = new RexWatch(rex, options, clock, new RexScripts(rex, (line) => lines.push(line)));
++    await settle();
++    rex.calls.length = 0;
++    return { fake, rex, clock, lines, seen, watch };
++  }
++
++  test("a census of two sessions with 26 blocks costs one rex call", async () => {
++    const { rex, clock, seen, watch } = await watched();
++    expect(seen.up).toBe(1);
++    clock.tick();
++    await settle();
++    expect(rex.calls).toEqual([["do", "--json", "-"]]);
++    watch.close();
++  });
++
++  test("a census whose script fails reads call by call, finds the same herd, and is logged once", async () => {
++    const { fake, rex, clock, lines, seen, watch } = await watched();
++    fake.scriptFailure = "refused";
++    clock.tick();
++    await settle();
++    clock.tick();
++    await settle();
++    expect(rex.calls.map((argv) => argv[0])).toEqual(["do", "ls", "window", "window", "do", "ls", "window", "window"]);
++    expect(seen.topology).toBe(0);
++    expect(lines.length).toBe(1);
++    watch.close();
++  });
++});
++
++describe("the census follows attention", () => {
++  const TICKS_PER_MINUTE = 60_000 / RESYNC_MS;
++
++  async function censusCounter(attention?: () => MuxAttention) {
++    const fake = new FakeRex();
++    fake.addTerminals(21);
++    const rex = new RecordingRex(fake);
++    const clock = new ManualClock();
++    const { options } = watchOptions();
++    if (attention !== undefined) options.attention = attention;
++    const watch = new RexWatch(rex, options, clock, new RexScripts(rex, () => undefined));
++    await settle();
++    rex.calls.length = 0;
++    const censusesOver = async (ticks: number): Promise<number> => {
++      for (let tick = 0; tick < ticks; tick += 1) {
++        clock.tick();
++        await settle();
++      }
++      const runs = rex.calls.length;
++      rex.calls.length = 0;
++      return runs;
++    };
++    return { watch, censusesOver };
++  }
++
++  test("five minutes nobody reads run the census 5 times, not 60", async () => {
++    const { watch, censusesOver } = await censusCounter(() => "idle");
++    expect(await censusesOver(5 * TICKS_PER_MINUTE)).toBe(5);
++    watch.close();
++  });
++
++  test("a minute somebody reads runs the census 12 times", async () => {
++    const { watch, censusesOver } = await censusCounter(() => "watched");
++    expect(await censusesOver(TICKS_PER_MINUTE)).toBe(12);
++    watch.close();
++  });
++
++  test("a reader arriving brings the census back on the next tick", async () => {
++    let attention: MuxAttention = "idle";
++    const { watch, censusesOver } = await censusCounter(() => attention);
++    expect(await censusesOver(3)).toBe(0);
++    attention = "watched";
++    expect(await censusesOver(1)).toBe(1);
++    watch.close();
++  });
++
++  test("a watch given no attention keeps the census every 5 s", async () => {
++    const { watch, censusesOver } = await censusCounter();
++    expect(await censusesOver(TICKS_PER_MINUTE)).toBe(12);
++    watch.close();
++  });
++});
++
++describe("a census that fails", () => {
++  async function failing() {
++    const rex = new FailingRex();
++    const clock = new ManualClock();
++    const { seen, options } = watchOptions();
++    const watch = new RexWatch(rex, options, clock, new RexScripts(rex, () => undefined));
++    await settle();
++    return { rex, clock, seen, watch };
++  }
++
++  test("a census killed at its deadline after the watch is up keeps the stream up", async () => {
++    const { rex, clock, seen, watch } = await failing();
++    rex.answer = { code: TIMED_OUT_CODE, stdout: "", stderr: "rex timed out" };
++    clock.tick();
++    await settle();
++    expect(seen.down).toEqual([]);
++    expect(rex.kills).toBe(0);
++    rex.answer = null;
++    clock.tick();
++    await settle();
++    expect(seen.up).toBe(1);
++    expect(seen.down).toEqual([]);
++    watch.close();
++  });
++
++  test("a census that finds no server after the watch is up ends the watch", async () => {
++    const { rex, clock, seen, watch } = await failing();
++    rex.answer = { code: 4, stdout: "", stderr: "Error: no Rex server is running at /x" };
++    clock.tick();
++    await settle();
++    expect(seen.down).toEqual(["Error: no Rex server is running at /x"]);
++    expect(rex.kills).toBe(1);
++    watch.close();
++  });
++
++  test("a census killed at its deadline before the first answer ends the watch", async () => {
++    const rex = new FailingRex();
++    rex.answer = { code: TIMED_OUT_CODE, stdout: "", stderr: "rex timed out" };
++    const { seen, options } = watchOptions();
++    const watch = new RexWatch(rex, options, new ManualClock(), new RexScripts(rex, () => undefined));
++    await settle();
++    expect(seen.up).toBe(0);
++    expect(seen.down).toEqual(["rex timed out"]);
++    watch.close();
++  });
++});
++
++function blockLine(blockId: string, name: string, payload: JsonObject): string {
++  return JSON.stringify({
++    type: "session_event",
++    payload: { session_id: "session:s", event: { type: "block_event", payload: { block_id: blockId, creator_name: "com.superlogical.terminal", name, payload } } },
++  });
++}
++
++function statusReport(state: string, updatedAt: string): JsonObject {
++  return { id: "", reason: "report", record: { state, app: "claude-code", effective_app: "claude-code", updated_at: updatedAt, owner: { pid: 6998, name: "claude" } } };
++}
++
++describe("pane events poke once per change", () => {
++  async function streaming() {
++    const rex = new StreamRex();
++    const { seen, options } = watchOptions();
++    const watch = new RexWatch(rex, options, new HeldClock());
++    await settle();
++    return { seen, watch, send: (line: string) => rex.streams[0]!.onLine(line) };
++  }
++
++  test("repeated identical status reports poke the pane once, and a new state pokes it again", async () => {
++    const { seen, watch, send } = await streaming();
++    send(blockLine("block:b", "program_status_changed", statusReport("working", "14:57:54")));
++    send(blockLine("block:b", "program_status_changed", statusReport("working", "14:57:59")));
++    send(blockLine("block:b", "program_status_changed", statusReport("working", "14:58:04")));
++    send(blockLine("block:b", "program_status_changed", statusReport("blocked", "14:58:34")));
++    expect(seen.panes).toEqual(["block:b", "block:b"]);
++    watch.close();
++  });
++
++  test("a status cleared twice pokes once, and the next report pokes again", async () => {
++    const { seen, watch, send } = await streaming();
++    send(blockLine("block:b", "program_status_removed", { ids: [""], reason: "clear" }));
++    send(blockLine("block:b", "program_status_removed", { ids: [""], reason: "clear" }));
++    send(blockLine("block:b", "program_status_changed", statusReport("idle", "14:59:00")));
++    expect(seen.panes).toEqual(["block:b", "block:b"]);
++    watch.close();
++  });
++
++  test("a process change pokes only when the foreground's pid, name or folder moves", async () => {
++    const { seen, watch, send } = await streaming();
++    const foreground = (generation: number, pid: number, name: string): JsonObject => ({ generation, foreground: { pid, name, cwd: "/home/dev/app" } });
++    send(blockLine("block:b", "process_changed", foreground(1, 779, "zsh")));
++    send(blockLine("block:b", "process_changed", foreground(2, 779, "zsh")));
++    send(blockLine("block:b", "process_changed", foreground(3, 6998, "claude")));
++    send(blockLine("block:b", "process_changed", { generation: 4, foreground: null }));
++    expect(seen.panes).toEqual(["block:b", "block:b", "block:b"]);
++    watch.close();
++  });
++
++  test("a repeated title pokes once", async () => {
++    const { seen, watch, send } = await streaming();
++    send(blockLine("block:b", "title_changed", { title: "✳ Probe", owner: { pid: 6998, name: "claude" } }));
++    send(blockLine("block:b", "title_changed", { title: "✳ Probe", owner: { pid: 6998, name: "claude" } }));
++    send(blockLine("block:b", "title_changed", { title: "⠂ Probe", owner: { pid: 6998, name: "claude" } }));
++    expect(seen.panes).toEqual(["block:b", "block:b"]);
++    watch.close();
++  });
++
++  test("each block keeps its own last report", async () => {
++    const { seen, watch, send } = await streaming();
++    send(blockLine("block:a", "program_status_changed", statusReport("working", "14:57:54")));
++    send(blockLine("block:b", "program_status_changed", statusReport("working", "14:57:54")));
++    expect(seen.panes).toEqual(["block:a", "block:b"]);
++    watch.close();
++  });
++
++  test("a pane event with nothing to compare pokes every time", async () => {
++    const { seen, watch, send } = await streaming();
++    send(blockLine("block:b", "program_status_changed", { state: "working" }));
++    send(blockLine("block:b", "program_status_changed", { state: "working" }));
++    send(blockLine("block:b", "pwd_changed", { pwd: "file://host/home/dev/app", owner: { pid: 779, name: "fish" } }));
++    send(blockLine("block:b", "pwd_changed", { pwd: "file://host/home/dev/app", owner: { pid: 779, name: "fish" } }));
++    expect(seen.panes).toEqual(["block:b", "block:b", "block:b", "block:b"]);
++    watch.close();
++  });
++});
+diff --git a/bridge/mux/rex/watch.ts b/bridge/mux/rex/watch.ts
+index a9f504398..afddac13c 100644
+--- a/bridge/mux/rex/watch.ts
++++ b/bridge/mux/rex/watch.ts
+@@ -12,10 +12,12 @@
+ // it is up only after a census succeeds.
+ 
+ import type { MuxSubscription, MuxWatchOptions } from "../types.ts";
+-import type { RexExec, RexStreamClient } from "./exec.ts";
+-import { parseEvent, parseSessions, parseView, saysUnreachable } from "./protocol.ts";
++import { TIMED_OUT_CODE, type RexExec, type RexStreamClient } from "./exec.ts";
++import { parseEvent, parseSessions, parseView, saysUnreachable, type RexCensusEntry, type RexPaneReport } from "./protocol.ts";
++import { RexScripts } from "./script.ts";
+ 
+ export const RESYNC_MS = 5000;
++export const UNWATCHED_RESYNC_MS = 60_000;
+ 
+ /** A pending timer, as the platform hands one back. */
+ export type WatchTimer = ReturnType<typeof setTimeout>;
+@@ -40,23 +42,33 @@ export const REAL_CLOCK: WatchClock = {
+ type Census = { readonly ok: true; readonly signature: string } | { readonly ok: false; readonly code: number; readonly stderr: string };
+ 
+ /** The herd's shape and names: sessions, windows, blocks, active window, focused block. */
+-export async function rexCensus(exec: RexExec): Promise<Census> {
++export async function rexCensus(exec: RexExec, scripts: RexScripts): Promise<Census> {
++  const scripted = await scripts.census();
++  if (scripted.kind === "answer") return { ok: true, signature: censusSignature(scripted.value) };
++  if (scripted.kind === "unreachable") return { ok: false, code: scripted.result.code, stderr: scripted.result.stderr };
+   const listed = await exec.run(["ls", "--json", "--short=false"]);
+   if (listed.code !== 0) return { ok: false, code: listed.code, stderr: listed.stderr };
+-  const parts: string[] = [];
++  const entries: RexCensusEntry[] = [];
+   for (const session of parseSessions(listed.stdout)) {
+-    parts.push(`s:${session.sessionId}:${session.label}`);
+     const viewed = await exec.run(["window", "ls", "-s", session.sessionId, "--json"]);
+     // A session closed between the two calls: its absence is the change, the next census sees it.
+-    if (viewed.code !== 0) continue;
+-    const view = parseView(viewed.stdout);
++    entries.push({ session, view: viewed.code === 0 ? parseView(viewed.stdout) : null });
++  }
++  return { ok: true, signature: censusSignature(entries) };
++}
++
++function censusSignature(entries: readonly RexCensusEntry[]): string {
++  const parts: string[] = [];
++  for (const { session, view } of entries) {
++    parts.push(`s:${session.sessionId}:${session.label}`);
++    if (view === null) continue;
+     parts.push(`a:${view.activeWindowId ?? ""}`);
+     for (const window of view.windows) {
+       parts.push(`w:${window.windowId}:${window.label}:${window.focusedBlockId ?? ""}`);
+       for (const block of window.blocks) parts.push(`b:${block.blockId}`);
+     }
+   }
+-  return { ok: true, signature: parts.join(";") };
++  return parts.join(";");
+ }
+ 
+ export class RexWatch implements MuxSubscription {
+@@ -66,11 +78,14 @@ export class RexWatch implements MuxSubscription {
+   private up = false;
+   private syncing = false;
+   private lastSignature: string | null = null;
++  private ticksSinceCensus = 0;
++  private readonly lastReports = new Map<string, string>();
+ 
+   constructor(
+     private readonly exec: RexExec,
+     private readonly options: MuxWatchOptions,
+     private readonly clock: WatchClock = REAL_CLOCK,
++    private readonly scripts: RexScripts = new RexScripts(exec, (line) => console.log(line)),
+   ) {
+     this.start();
+   }
+@@ -87,7 +102,7 @@ export class RexWatch implements MuxSubscription {
+       this.client = null;
+       return;
+     }
+-    this.timer = this.clock.setInterval(() => void this.census(), RESYNC_MS);
++    this.timer = this.clock.setInterval(() => this.tick(), RESYNC_MS);
+     void this.census();
+   }
+ 
+@@ -96,7 +111,26 @@ export class RexWatch implements MuxSubscription {
+     const event = parseEvent(line);
+     if (event === null) return;
+     if (event.kind === "topology") this.options.onTopologyChange();
+-    if (event.kind === "pane") this.options.onPaneChange(event.blockId);
++    if (event.kind === "pane" && this.reportsMoved(event.blockId, event.reports)) this.options.onPaneChange(event.blockId);
++  }
++
++  private reportsMoved(blockId: string, reports: readonly RexPaneReport[]): boolean {
++    if (reports.length === 0) return true;
++    let moved = false;
++    for (const { slot, value } of reports) {
++      const key = `${blockId} ${slot}`;
++      if (this.lastReports.get(key) === value) continue;
++      this.lastReports.set(key, value);
++      moved = true;
++    }
++    return moved;
++  }
++
++  private tick(): void {
++    this.ticksSinceCensus += 1;
++    if (this.options.attention?.() === "idle" && this.ticksSinceCensus * RESYNC_MS < UNWATCHED_RESYNC_MS) return;
++    this.ticksSinceCensus = 0;
++    void this.census();
+   }
+ 
+   /**
+@@ -107,12 +141,13 @@ export class RexWatch implements MuxSubscription {
+     if (this.closed || this.syncing) return;
+     this.syncing = true;
+     try {
+-      const census = await rexCensus(this.exec);
++      const census = await rexCensus(this.exec, this.scripts);
+       if (this.closed) return;
+       if (!census.ok) {
+         // Before the first answer, or when rex itself is gone, that IS the watch ending: the caller
+         // reconnects on its own backoff. A refusal from a server that answered before is transient.
+-        if (!this.up || saysUnreachable(census.code, census.stderr)) this.end(census.stderr.trim() || `rex exited ${String(census.code)}`);
++        const timedOutWhileUp = this.up && census.code === TIMED_OUT_CODE;
++        if (!this.up || (!timedOutWhileUp && saysUnreachable(census.code, census.stderr))) this.end(census.stderr.trim() || `rex exited ${String(census.code)}`);
+         return;
+       }
+       if (!this.up) {
+diff --git a/bridge/state-engine-unwatched.test.ts b/bridge/state-engine-unwatched.test.ts
+new file mode 100644
+index 000000000..2acde5037
+--- /dev/null
++++ b/bridge/state-engine-unwatched.test.ts
+@@ -0,0 +1,178 @@
++import { describe, expect, test } from "bun:test";
++
++import { ATTENTION_WINDOW_MS, StateEngine, UNWATCHED_POLL_MS } from "./state-engine.ts";
++import { muxOk } from "./mux/types.ts";
++import type { MuxAdapter, MuxPane } from "./mux/types.ts";
++import type { AgentStatus } from "./types.ts";
++
++const FAST = 1500;
++const RELAXED = 12_000;
++const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
++const snapshotsPerMinute = (cadenceMs: number) => Math.floor(60_000 / cadenceMs);
++
++function claudePane(paneId: string, status: AgentStatus, extra: Partial<MuxPane> = {}): MuxPane {
++  return { paneId, spaceId: "$0", spaceLabel: "s", spaceNumber: 1, tabId: "@0", cwd: "/w", focused: false, alive: true, agent: "claude", status, ...extra };
++}
++
++function harness(opts: { unwatched?: boolean } = {}) {
++  const reads: string[] = [];
++  const fake = { panes: [claudePane("%1", "working"), claudePane("%2", "working")], reads, snapshots: 0, up: true };
++  const stub: Partial<MuxAdapter> = {
++    snapshot: () => {
++      fake.snapshots++;
++      return fake.up ? Promise.resolve({ panes: fake.panes, spaces: [], tabs: [] }) : Promise.reject(new Error("rex is down"));
++    },
++    readGrid: (paneId: string) => {
++      fake.reads.push(paneId);
++      return Promise.resolve(muxOk({ paneId, text: "", truncated: false, revision: 0 }));
++    },
++  };
++  // SAFETY: a poll of claude panes with no journal titles reaches only `snapshot` and `readGrid`.
++  const engine = new StateEngine(stub as MuxAdapter, FAST, opts.unwatched === false ? {} : { unwatchedPollMs: UNWATCHED_POLL_MS });
++  engine["started"] = true;
++  const poll = () => engine["poll"]();
++  const cadence = () => engine["cadenceMs"];
++  const lookAway = () => engine.noteAttention(Date.now() - ATTENTION_WINDOW_MS - 1);
++  return { fake, engine, poll, cadence, lookAway };
++}
++
++describe("StateEngine: nobody reading", () => {
++  test("a connected engine nobody reads takes one snapshot a minute where it took five", async () => {
++    const before = harness({ unwatched: false });
++    const after = harness();
++    await before.poll();
++    await after.poll();
++    before.engine.setCadence(RELAXED);
++    after.engine.setCadence(RELAXED);
++    expect(snapshotsPerMinute(before.cadence())).toBe(5);
++    expect(snapshotsPerMinute(after.cadence())).toBe(1);
++    before.engine.stop();
++    after.engine.stop();
++  });
++
++  test("a reader arriving re-arms the relaxed cadence and takes a snapshot at once", async () => {
++    const { fake, engine, poll, cadence } = harness();
++    await poll();
++    engine.setCadence(RELAXED);
++    expect(cadence()).toBe(UNWATCHED_POLL_MS);
++    const before = fake.snapshots;
++    engine.noteAttention();
++    expect(cadence()).toBe(RELAXED);
++    expect(fake.snapshots).toBe(before + 1);
++    await settle();
++    engine.noteAttention();
++    expect(fake.snapshots).toBe(before + 1);
++    expect(cadence()).toBe(RELAXED);
++    engine.stop();
++  });
++
++  test("attention lapsing relaxes the engine on its next poll", async () => {
++    const { engine, poll, cadence, lookAway } = harness();
++    await poll();
++    engine.noteAttention();
++    await settle();
++    engine.setCadence(RELAXED);
++    expect(cadence()).toBe(RELAXED);
++    lookAway();
++    await poll();
++    expect(cadence()).toBe(UNWATCHED_POLL_MS);
++    engine.stop();
++  });
++
++  test("an event stream that drops while nobody reads stays at the unwatched cadence", async () => {
++    const { engine, poll, cadence } = harness();
++    await poll();
++    engine.setCadence(FAST);
++    expect(cadence()).toBe(UNWATCHED_POLL_MS);
++    engine.stop();
++  });
++
++  test("an engine that has never connected keeps the fast retry even when nobody reads", async () => {
++    const { fake, engine, poll, cadence } = harness();
++    fake.up = false;
++    await poll();
++    expect(cadence()).toBe(FAST);
++    engine.stop();
++  });
++
++  test("a poll that fails after the engine connected retries at the unwatched cadence while nobody reads", async () => {
++    const { fake, engine, poll, cadence } = harness();
++    await poll();
++    fake.up = false;
++    await poll();
++    expect(engine.current().bridge).not.toBe("connected");
++    expect(cadence()).toBe(UNWATCHED_POLL_MS);
++    engine.noteAttention();
++    await settle();
++    expect(cadence()).toBe(FAST);
++    engine.stop();
++  });
++
++  test("a new agent pane that names no session does not hold an engine nobody reads at the fast cadence", async () => {
++    const { fake, engine, poll, cadence } = harness();
++    await poll();
++    engine.setCadence(RELAXED);
++    fake.panes = [...fake.panes, claudePane("%3", "idle")];
++    await poll();
++    expect(engine.hot()).toBe(true);
++    expect(cadence()).toBe(UNWATCHED_POLL_MS);
++    engine.stop();
++  });
++
++  test("an input written while nobody reads still buys the fast spell", async () => {
++    const { engine, poll, cadence } = harness();
++    await poll();
++    engine.setCadence(RELAXED);
++    engine.noteInput();
++    expect(cadence()).toBe(FAST);
++    engine.stop();
++  });
++
++  test("nobody reading, only a pane whose status moved has its screen read, and a reader brings every read back", async () => {
++    const { fake, engine, poll } = harness();
++    await poll();
++    expect(fake.reads.toSorted()).toEqual(["%1", "%2"]);
++    fake.reads.length = 0;
++    await poll();
++    expect(fake.reads).toEqual([]);
++    expect(engine.readsPane("%1")).toBe(false);
++    fake.panes = [claudePane("%1", "blocked"), claudePane("%2", "working")];
++    await poll();
++    expect(fake.reads).toEqual(["%1"]);
++    expect(engine.readsPane("%1")).toBe(true);
++    expect(engine.readsPane("%2")).toBe(false);
++    fake.reads.length = 0;
++    engine.noteAttention();
++    await settle();
++    expect(fake.reads.toSorted()).toEqual(["%1", "%2"]);
++    engine.stop();
++  });
++
++  test("nobody reading, a pane whose foreground or title changed has its screen read", async () => {
++    const { fake, engine, poll } = harness();
++    await poll();
++    fake.reads.length = 0;
++    fake.panes = [claudePane("%1", "working", { foregroundCommand: "node" }), claudePane("%2", "working")];
++    await poll();
++    expect(fake.reads).toEqual(["%1"]);
++    fake.reads.length = 0;
++    fake.panes = [claudePane("%1", "working", { foregroundCommand: "node" }), claudePane("%2", "working", { terminalTitle: "fix the parser" })];
++    await poll();
++    expect(fake.reads).toEqual(["%2"]);
++    engine.stop();
++  });
++
++  test("an engine built without an unwatched cadence ignores attention, as before", async () => {
++    const { fake, engine, poll, cadence } = harness({ unwatched: false });
++    await poll();
++    engine.setCadence(RELAXED);
++    expect(cadence()).toBe(RELAXED);
++    fake.reads.length = 0;
++    await poll();
++    expect(fake.reads.toSorted()).toEqual(["%1", "%2"]);
++    const before = fake.snapshots;
++    engine.noteAttention();
++    expect(fake.snapshots).toBe(before);
++    engine.stop();
++  });
++});
+diff --git a/bridge/state-engine.ts b/bridge/state-engine.ts
+index 923a41f15..9552d7ecb 100644
+--- a/bridge/state-engine.ts
++++ b/bridge/state-engine.ts
+@@ -309,6 +309,10 @@ function toView(pane: MuxPane, kind: "agent" | "shell"): AgentView {
+   return view;
+ }
+ 
++function paneMotionOf(pane: MuxPane): string {
++  return [pane.agent, pane.status, pane.blockedBy ?? "", pane.foregroundCommand ?? "", normalizeTerminalTitle(pane.terminalTitle) ?? "", pane.paneLabel ?? ""].join("\x00");
++}
++
+ export interface EngineSnapshot {
+   agents: AgentView[];
+   shellPanes: AgentView[];
+@@ -329,6 +333,8 @@ export interface EngineSnapshot {
+  */
+ export const ATTENTION_WINDOW_MS = 10_000;
+ 
++export const UNWATCHED_POLL_MS = 60_000;
++
+ /**
+  * A harness's session name read out of its own journal when the pane reports no session ref, bound by
+  * the pane's foreground argv instead: Muse's user-given name (bridge/journal/muse.ts
+@@ -429,15 +435,27 @@ export class StateEngine {
+   // The screen's ask, when the bridge reads screens (see liftScreenAsks). Absent: the mux's status
+   // stands as reported.
+   private screenAsk: ScreenAsk | undefined;
++  private readonly unwatchedPollMs: number | undefined;
++  private paneMotion = new Map<string, string>();
++  private panesToRead: ReadonlySet<string> = new Set();
+   constructor(
+     private readonly mux: MuxAdapter,
+     private readonly pollMs: number,
+-    opts: { argvNames?: Readonly<Record<string, ArgvNameProbe>>; titles?: SessionTitleLookup } = {},
++    opts: { argvNames?: Readonly<Record<string, ArgvNameProbe>>; titles?: SessionTitleLookup; unwatchedPollMs?: number } = {},
+   ) {
+     this.cadenceMs = pollMs;
+     this.baseCadenceMs = pollMs;
+     this.argvNames = opts.argvNames ?? {};
+     this.titles = opts.titles;
++    this.unwatchedPollMs = opts.unwatchedPollMs;
++  }
++
++  unwatched(): boolean {
++    return this.unwatchedPollMs !== undefined && this.attention() === "idle";
++  }
++
++  readsPane(paneId: string): boolean {
++    return this.panesToRead.has(paneId);
+   }
+ 
+   /**
+@@ -497,7 +515,11 @@ export class StateEngine {
+    * census running fast forever.
+    */
+   noteAttention(now = Date.now()): void {
++    const returning = this.attention(now) === "idle";
+     this.lastReadAt = now;
++    if (!returning || !this.started || this.unwatchedPollMs === undefined) return;
++    this.applyCadence(this.effectiveCadence());
++    this.pokeNow();
+   }
+ 
+   /**
+@@ -598,7 +620,10 @@ export class StateEngine {
+ 
+   /** The watch's cadence, tightened to the fast one while an intent holds the engine hot. */
+   private effectiveCadence(): number {
+-    return this.hot() ? Math.min(this.pollMs, this.baseCadenceMs) : this.baseCadenceMs;
++    const fast = Math.min(this.pollMs, this.baseCadenceMs);
++    if (this.inputHotPolls > 0) return fast;
++    if (this.unwatchedPollMs !== undefined && this.sawHerd && this.unwatched()) return Math.max(this.baseCadenceMs, this.unwatchedPollMs);
++    return this.hot() ? fast : this.baseCadenceMs;
+   }
+ 
+   /**
+@@ -747,6 +772,11 @@ export class StateEngine {
+         for (const fn of this.removeListeners) fn(id);
+       }
+ 
++      const motion = new Map(panes.map((p) => [p.paneId, paneMotionOf(p)]));
++      const readEvery = !this.unwatched();
++      this.panesToRead = new Set(agents.filter((a) => readEvery || this.paneMotion.get(a.paneId) !== motion.get(a.paneId)).map((a) => a.paneId));
++      this.paneMotion = motion;
++
+       // Enrich panes with their harness's own session name (Claude's `/rename` name from pane
+       // text, Muse's user-given name from its journal). Best-effort: a failed read keeps the
+       // last-known name and never fails the poll. The revision map lets unchanged panes skip
+@@ -867,7 +897,7 @@ export class StateEngine {
+     revisions: Map<string, number>,
+   ): Promise<void> {
+     const journal = new Map(agents.map((a) => [a.paneId, this.titles?.(a)]));
+-    const fallback = agents.filter((a) => journal.get(a.paneId)?.person === undefined);
++    const fallback = agents.filter((a) => journal.get(a.paneId)?.person === undefined && this.panesToRead.has(a.paneId));
+     const screened = fallback.filter((a) => SCREEN_NAME_READERS.has(a.agent));
+     const argvBound = fallback.filter((a) => this.argvNames[a.agent] !== undefined);
+     const unchanged = (a: AgentView): boolean => {
+diff --git a/bridge/surface/shadow.test.ts b/bridge/surface/shadow.test.ts
+index d521df08c..c4609f007 100644
+--- a/bridge/surface/shadow.test.ts
++++ b/bridge/surface/shadow.test.ts
+@@ -92,6 +92,17 @@ describe("surface shadow", () => {
+     expect(counters).toEqual({ observed: 1, free: 1, unknown: {}, modal: {}, disagreements: 0 });
+   });
+ 
++  test("a pane left out by shouldRead is not read and keeps the Surface of its last read", async () => {
++    const r = rig();
++    r.mux.set("w1:p1", IDLE, 7);
++    r.mux.set("w1:p2", IDLE, 7);
++    await r.shadow.observe([agent("w1:p1"), agent("w1:p2")]);
++    r.mux.reads.length = 0;
++    await r.shadow.observe([agent("w1:p1"), agent("w1:p2")], (a) => a.paneId === "w1:p2");
++    expect(r.mux.reads.map((read) => read.paneId)).toEqual(["w1:p2"]);
++    expect(r.shadow.surfaceOf("w1:p1")).toEqual({ revision: 7, turn: "idle", modal: "none", composer: "empty" });
++  });
++
+   test("says a Stop has a key only for a pane read under a profile with an interrupt key (M68)", async () => {
+     const r = rig();
+     r.mux.set("w1:p1", IDLE, 7);
+diff --git a/bridge/surface/shadow.ts b/bridge/surface/shadow.ts
+index 2e8f7501a..56826540b 100644
+--- a/bridge/surface/shadow.ts
++++ b/bridge/surface/shadow.ts
+@@ -291,7 +291,7 @@ export class SurfaceShadow {
+    * last one is still reading adds a tick to every pane instead, so a slow multiplexer shows as stale
+    * and never as free. Never throws.
+    */
+-  async observe(agents: readonly AgentView[]): Promise<void> {
++  async observe(agents: readonly AgentView[], shouldRead: (agent: AgentView) => boolean = () => true): Promise<void> {
+     const at = this.now();
+     if (this.observing) {
+       for (const state of this.panes.values()) {
+@@ -310,6 +310,7 @@ export class SurfaceShadow {
+         this.versions.delete(id);
+       }
+       for (const agent of agents) {
++        if (!shouldRead(agent)) continue;
+         try {
+           await this.readPane(agent, "poll");
+         } catch (err) {

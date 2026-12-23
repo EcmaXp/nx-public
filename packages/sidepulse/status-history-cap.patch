@@ -1,0 +1,39 @@
+--- a/src/sidepulse/audit.py
++++ b/src/sidepulse/audit.py
+@@ -3,6 +3,7 @@
+ import csv
+ import html
+ import json
++import os
+ from datetime import datetime, timezone
+ from pathlib import Path
+ from typing import Any, Iterator
+@@ -15,6 +16,8 @@
+ 
+ STATUS_AUDIT_LOG_NAME = "event-status.jsonl"
+ STATUS_HISTORY_LOG_NAME = "status-history.jsonl"
++STATUS_HISTORY_CAP_BYTES = 128 * 1024 * 1024
++STATUS_HISTORY_KEEP_BYTES = 64 * 1024 * 1024
+ RAW_PREVIEW_LIMIT = 2000
+ MESSAGE_PREVIEW_LIMIT = 240
+ AUDIT_COLUMNS = (
+@@ -82,6 +85,19 @@
+             )
+             + "\n"
+         )
++    trim_status_history(target)
++
++
++def trim_status_history(path: Path) -> None:
++    if path.stat().st_size <= STATUS_HISTORY_CAP_BYTES:
++        return
++    with path.open("rb") as handle:
++        handle.seek(-STATUS_HISTORY_KEEP_BYTES, os.SEEK_END)
++        handle.readline()
++        newest = handle.read()
++    trimmed = path.with_name(f"{path.name}.trim")
++    trimmed.write_bytes(newest)
++    os.replace(trimmed, path)
+ 
+ 
+ def status_history_record(

@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+set -u
+PATH=$HOME/.nix-profile/bin:/etc/profiles/per-user/$USER/bin:/run/current-system/sw/bin:/opt/homebrew/bin:$PATH
+
+frame=${NX_AGENT_CACHE_DIR:-$HOME/.cache/nx/agent}/rex-blocks/${1#block:}.json
+[[ -r $frame ]] || exit 0
+transcript=$(jq -r '.transcript_path // empty' "$frame" 2>/dev/null)
+cwd=$(jq -r '.cwd // empty' "$frame" 2>/dev/null)
+
+if [[ -n $transcript && -r $transcript ]]; then
+  while IFS= read -r dir; do
+    if top=$(git -C "$dir" rev-parse --show-toplevel 2>/dev/null); then
+      printf '%s\n' "$top"
+      exit 0
+    fi
+  done < <(
+    rg -o --no-filename '"name":"(Edit|Write|MultiEdit|NotebookEdit)","input":\{"(file_path|notebook_path)":"[^"]+"' "$transcript" |
+      tail -n 200 | tac |
+      sed -E 's/.*_path":"//; s/"$//; s#/[^/]*$##' |
+      awk '!seen[$0]++'
+  )
+fi
+
+[[ -n $cwd ]] && printf '%s\n' "$cwd"
+exit 0

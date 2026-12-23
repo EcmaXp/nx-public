@@ -1,0 +1,17 @@
+#!/usr/bin/env -S fish --no-config
+nh clean all
+nix store optimise
+
+if type -q mise
+    mise cache clear
+    mise prune --yes
+end
+
+if type -q uv
+    UV_LOCK_TIMEOUT=10 uv cache prune
+    or echo "nx clean: skipped uv cache prune, another uv process holds the cache" >&2
+end
+
+if type -q brew
+    brew cleanup --prune=all
+end

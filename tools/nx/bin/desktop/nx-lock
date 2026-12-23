@@ -1,0 +1,172 @@
+#!/usr/bin/env -S just -f
+# nx-lock: Lock file update commands
+
+export JUST_JUSTFILE := justfile()
+
+commit := "true"
+check := "false"
+cooldown := "7"
+
+# List all commands
+default:
+    @just --list
+
+# Update every lock: flake, uv, cargo, mise, skills (stops at the first failure)
+all: _overrides flake uv cargo mise skills
+
+[no-exit-message]
+[private]
+_overrides checker="":
+    #!/usr/bin/env bash
+    set -uo pipefail
+    export LC_ALL=C
+
+    refuse() {
+        echo "nx lock: $1" >&2
+        exit 2
+    }
+    commit={{quote(commit)}}
+    check={{quote(check)}}
+    cooldown={{quote(cooldown)}}
+
+    case "$commit" in
+        true | false) ;;
+        *) refuse "commit must be true or false, got '$commit'" ;;
+    esac
+    case "$check" in
+        true | false) ;;
+        *) refuse "check must be true or false, got '$check'" ;;
+    esac
+    case "$cooldown" in
+        "" | *[!0-9]*) refuse "cooldown must be a whole number of days, got '$cooldown'" ;;
+    esac
+    if [ "$check" = true ] && [ -z {{quote(checker)}} ]; then
+        refuse "check=true works only with skills"
+    fi
+
+# Update flake.lock with a cooldown: pin each github input to the newest commit
+# at least `cooldown` days old (cooldown=0 disables). Auto-commits if changed.
+flake: _overrides
+    uv run --script "$NH_FLAKE/tools/nx/lock/flake.py" --commit {{quote(commit)}} --cooldown {{quote(cooldown)}}
+
+[doc('Update tools/pibox/flake.lock with the same cooldown; the next pibox launch rebuilds the machine (not part of `all`)')]
+pibox: _overrides
+    uv run --script "$NH_FLAKE/tools/nx/lock/flake.py" --target pibox --commit {{quote(commit)}} --cooldown {{quote(cooldown)}}
+
+# Update mise lockfiles across the flake, or only the named tools (auto-commits if changed)
+[positional-arguments]
+mise *tools: _overrides
+    uv run --script "$NH_FLAKE/tools/nx/lock/mise.py" --commit {{quote(commit)}} -- "$@"
+
+# Refresh vendored upstream agent skills (auto-commits if changed)
+skills: (_overrides "skills")
+    uv run --script "$NH_FLAKE/tools/nx/lock/skills.py" --commit {{quote(commit)}} --check {{quote(check)}}
+
+# Update uv.lock (auto-commits if changed)
+uv: _overrides
+    #!/usr/bin/env -S uv run --script
+    # /// script
+    # requires-python = ">=3.14"
+    # dependencies = []
+    # ///
+    import os
+    import subprocess
+    from datetime import datetime
+    from pathlib import Path
+
+    flake = Path(os.environ["NH_FLAKE"])
+    should_commit = "{{commit}}" == "true"
+
+    subprocess.run(["uv", "lock", "--upgrade"], cwd=flake, check=True)
+
+    if should_commit:
+        status = subprocess.run(
+            ["git", "-C", str(flake), "status", "--porcelain", "--", "uv.lock"],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+        if not status.strip():
+            print("uv.lock: no changes")
+        else:
+            date = datetime.now().strftime("%Y-%m-%d")
+            subprocess.run(
+                ["nx", "git", "commit", f"feat(python): update uv.lock @ {date}", "uv.lock"],
+                check=True,
+            )
+
+# Update packages/*/Cargo.lock, skipping versions younger than `cooldown` days (auto-commits if changed)
+cargo: _overrides
+    #!/usr/bin/env -S uv run --script
+    # /// script
+    # requires-python = ">=3.14"
+    # dependencies = []
+    # ///
+    import os
+    import re
+    import subprocess
+    import sys
+    from datetime import datetime
+    from pathlib import Path
+
+    flake = Path(os.environ["NH_FLAKE"])
+    should_commit = "{{commit}}" == "true"
+    cooldown_days = int("{{cooldown}}")
+    first_cargo_with_cooldown = (1, 100)
+
+    probe = subprocess.run(
+        ["cargo", "+stable", "--version"], capture_output=True, text=True
+    )
+    found = re.match(r"cargo (\d+)\.(\d+)", probe.stdout)
+    is_new_enough = (
+        probe.returncode == 0
+        and found is not None
+        and (int(found[1]), int(found[2])) >= first_cargo_with_cooldown
+    )
+    if not is_new_enough:
+        sys.exit(
+            "cargo: the stable toolchain must be Cargo 1.100 or newer, older ones"
+            " ignore the cooldown; run `rustup toolchain install stable`"
+        )
+
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if key != "CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE"
+    }
+    env["CARGO_REGISTRY_GLOBAL_MIN_PUBLISH_AGE"] = (
+        f"{cooldown_days} days" if cooldown_days > 0 else "0"
+    )
+
+    locks = sorted(flake.glob("packages/*/Cargo.lock"))
+    for lock in locks:
+        print(f"cargo: {lock.parent.name}", flush=True)
+        subprocess.run(["cargo", "+stable", "update"], cwd=lock.parent, env=env, check=True)
+
+    status = subprocess.run(
+        [
+            "git",
+            "-C",
+            str(flake),
+            "status",
+            "--porcelain",
+            "--no-renames",
+            "--",
+            *(str(lock.relative_to(flake)) for lock in locks),
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    changed = [line[3:] for line in status.splitlines()]
+
+    if not changed:
+        print("Cargo.lock: no changes")
+    elif should_commit:
+        date = datetime.now().strftime("%Y-%m-%d")
+        subprocess.run(
+            ["nx", "git", "commit", f"feat(pkgs): update Cargo.lock @ {date}", *changed],
+            check=True,
+        )
+    else:
+        print("Cargo.lock: changed", *changed, sep="\n  ")

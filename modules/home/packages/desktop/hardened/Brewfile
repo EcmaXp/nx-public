@@ -1,0 +1,7 @@
+cask "1password-cli"
+cask "claude-code@latest"
+cask "font-d2coding"
+cask "font-jetbrains-mono"
+cask "ghostty", args: { appdir: "~/Applications" }
+cask "slack", args: { appdir: "~/Applications" }
+cask "zed", args: { appdir: "~/Applications" }

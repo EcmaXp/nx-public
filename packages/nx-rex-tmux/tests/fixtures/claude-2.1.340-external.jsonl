@@ -1,0 +1,31 @@
+{"argv":["-V"],"rc":0,"stdout_prefix":"tmux "}
+{"argv":["-V"],"rc":0,"stdout_prefix":"tmux "}
+{"argv":["-L","claude-swarm-{LEADER}","has-session","-t","claude-swarm"],"rc":1}
+{"argv":["-L","claude-swarm-{LEADER}","new-session","-d","-s","claude-swarm","-n","swarm-view","-P","-F","#{pane_id}","--","cat"],"rc":0,"stdout":"%0\n"}
+{"argv":["-L","claude-swarm-{LEADER}","list-panes","-t","claude-swarm:swarm-view","-F","#{pane_id}"],"rc":0,"stdout":"%0\n"}
+{"argv":["-L","claude-swarm-{LEADER}","set-option","-w","-t","claude-swarm:swarm-view","pane-border-status","top"],"rc":0}
+{"argv":["-L","claude-swarm-{LEADER}","set-option","-p","-t","%0","window-style","bg=default,fg=blue"],"rc":0}
+{"argv":["-L","claude-swarm-{LEADER}","set-option","-p","-t","%0","pane-border-style","fg=blue"],"rc":0}
+{"argv":["-L","claude-swarm-{LEADER}","set-option","-p","-t","%0","pane-active-border-style","fg=blue"],"rc":0}
+{"argv":["-L","claude-swarm-{LEADER}","select-pane","-t","%0","-T","gamma"],"rc":0}
+{"argv":["-L","claude-swarm-{LEADER}","set-option","-p","-t","%0","pane-border-format","#[fg=blue,bold] #{pane_title} #[default]"],"rc":0}
+{"argv":["-L","claude-swarm-{LEADER}","list-panes","-t","claude-swarm:swarm-view","-F","#{pane_id}"],"rc":0,"stdout":"%0\n"}
+{"argv":["-L","claude-swarm-{LEADER}","has-session","-t","claude-swarm"],"rc":0}
+{"argv":["-L","claude-swarm-{LEADER}","set-option","-p","-t","%0","remain-on-exit","failed"],"rc":0}
+{"argv":["-L","claude-swarm-{LEADER}","list-windows","-t","claude-swarm","-F","#{window_name}"],"rc":0,"stdout":"swarm-view\n"}
+{"argv":["-L","claude-swarm-{LEADER}","respawn-pane","-k","-t","%0","--","cd /tmp/rex-tmux-work && env CLAUDECODE=1 CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS=1 AWS_REGION=ap-northeast-2 AWS_DEFAULT_REGION=ap-northeast-2 NIX_SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt DISABLE_ERROR_REPORTING=1 DO_NOT_TRACK=1 ANTHROPIC_PROFILE='' ANTHROPIC_CONFIG_DIR='' CLAUDE_CODE_ATTRIBUTION_PROJECT='' CLAUDE_PROJECT_UUID='' CLAUDE_CODE_SPEND_PROJECT='' CLAUDE_CODE_SPEND_TAGS='' CLAUDE_CODE_USER_DELEGATED_SESSION_DIRECT_API='' CLAUDE_CODE_USER_DELEGATED_SESSION='' CLAUDE_CODE_USER_DELEGATED_SESSION_ANY_CHECK_MODEL='' CLAUDE_CODE_USER_DELEGATED_SESSION_SERVER_CHECK_PROVIDERS='' CLAUDE_CODE_USER_DELEGATED_SESSION_ROUTINE_SERVER_CHECK_PROVIDERS='' CLAUDE_CODE_USER_DELEGATED_SESSION_ALLOWED_CHECK_MODELS='' CLAUDE_CODE_EVEN_MORE_DANGEROUSLY_SKIP_PERMISSIONS= CLAUDE_CODE_LAUNCH_FOLDER_PLUGINS_TRUSTED= /opt/homebrew/Caskroom/claude-code@latest/2.1.340/claude --agent-id gamma@session-00000000 --agent-name gamma --team-name session-00000000 --agent-color blue --parent-session-id 00000000-0000-4000-8000-000000000001 --lead-verify-key SENTINEL-VERIFY-KEY --permission-mode auto --model claude-opus-5-5"],"rc":0}
+{"argv":["-L","claude-swarm-{LEADER}","list-panes","-t","claude-swarm:swarm-view","-F","#{pane_id}"],"rc":0,"stdout":"%0\n"}
+{"argv":["-L","claude-swarm-{LEADER}","list-panes","-t","claude-swarm:swarm-view","-F","#{pane_id}"],"rc":0,"stdout":"%0\n"}
+{"argv":["-L","claude-swarm-{LEADER}","list-panes","-t","claude-swarm:swarm-view","-F","#{pane_id}"],"rc":0,"stdout":"%0\n"}
+{"argv":["-L","claude-swarm-{LEADER}","split-window","-d","-t","%0","-v","-P","-F","#{pane_id}","--","cat"],"rc":0,"stdout":"%1\n"}
+{"argv":["-L","claude-swarm-{LEADER}","set-option","-p","-t","%1","window-style","bg=default,fg=green"],"rc":0}
+{"argv":["-L","claude-swarm-{LEADER}","set-option","-p","-t","%1","pane-border-style","fg=green"],"rc":0}
+{"argv":["-L","claude-swarm-{LEADER}","set-option","-p","-t","%1","pane-active-border-style","fg=green"],"rc":0}
+{"argv":["-L","claude-swarm-{LEADER}","select-pane","-t","%1","-T","delta"],"rc":0}
+{"argv":["-L","claude-swarm-{LEADER}","set-option","-p","-t","%1","pane-border-format","#[fg=green,bold] #{pane_title} #[default]"],"rc":0}
+{"argv":["-L","claude-swarm-{LEADER}","list-panes","-t","claude-swarm:swarm-view","-F","#{pane_id}"],"rc":0,"stdout":"%0\n%1\n"}
+{"argv":["-L","claude-swarm-{LEADER}","select-layout","-t","claude-swarm:swarm-view","tiled"],"rc":0}
+{"argv":["-L","claude-swarm-{LEADER}","set-option","-p","-t","%1","remain-on-exit","failed"],"rc":0}
+{"argv":["-L","claude-swarm-{LEADER}","respawn-pane","-k","-t","%1","--","cd /tmp/rex-tmux-work && env CLAUDECODE=1 CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS=1 AWS_REGION=ap-northeast-2 AWS_DEFAULT_REGION=ap-northeast-2 NIX_SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt DISABLE_ERROR_REPORTING=1 DO_NOT_TRACK=1 ANTHROPIC_PROFILE='' ANTHROPIC_CONFIG_DIR='' CLAUDE_CODE_ATTRIBUTION_PROJECT='' CLAUDE_PROJECT_UUID='' CLAUDE_CODE_SPEND_PROJECT='' CLAUDE_CODE_SPEND_TAGS='' CLAUDE_CODE_USER_DELEGATED_SESSION_DIRECT_API='' CLAUDE_CODE_USER_DELEGATED_SESSION='' CLAUDE_CODE_USER_DELEGATED_SESSION_ANY_CHECK_MODEL='' CLAUDE_CODE_USER_DELEGATED_SESSION_SERVER_CHECK_PROVIDERS='' CLAUDE_CODE_USER_DELEGATED_SESSION_ROUTINE_SERVER_CHECK_PROVIDERS='' CLAUDE_CODE_USER_DELEGATED_SESSION_ALLOWED_CHECK_MODELS='' CLAUDE_CODE_EVEN_MORE_DANGEROUSLY_SKIP_PERMISSIONS= CLAUDE_CODE_LAUNCH_FOLDER_PLUGINS_TRUSTED= /opt/homebrew/Caskroom/claude-code@latest/2.1.340/claude --agent-id delta@session-00000000 --agent-name delta --team-name session-00000000 --agent-color green --parent-session-id 00000000-0000-4000-8000-000000000001 --lead-verify-key SENTINEL-VERIFY-KEY --permission-mode auto --model claude-opus-5-5"],"rc":0}
+{"argv":["-L","claude-swarm-{LEADER}","kill-pane","-t","%0"],"rc":0}
+{"argv":["-L","claude-swarm-{LEADER}","kill-pane","-t","%1"],"rc":0}

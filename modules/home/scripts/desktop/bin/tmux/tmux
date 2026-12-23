@@ -1,0 +1,16 @@
+#!/bin/sh
+shim=$HOME/.local/libexec/nx-rex-tmux/tmux
+if [ -n "${REX_BLOCK:-}" ] && [ -z "${TMUX:-}" ] && [ "${NX_REX_TMUX:-}" != off ] && [ -x "$shim" ] && [ "${1:-}" = -L ]; then
+  case ${2:-} in
+    claude-swarm-*) exec "$shim" "$@" ;;
+  esac
+fi
+IFS=:
+for dir in $PATH; do
+  case $dir in
+    "$HOME/.nx/bin" | "$HOME/.nx/fallback/bin") continue ;;
+  esac
+  [ -f "$dir/tmux" ] && [ -x "$dir/tmux" ] && exec "$dir/tmux" "$@"
+done
+echo "tmux: no tmux binary on PATH behind the shim" >&2
+exit 127
